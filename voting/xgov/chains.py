@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Sequence, TYPE_CHECKING
 
 from voting.config import DAOParameters
@@ -10,6 +10,12 @@ if TYPE_CHECKING:
 
 RPC_NOT_SET = "RPC_NOT_SET"
 
+# XYZRelayer behind MessageDigestVerifier on Curve Block Oracle
+# 0x92C093c93D77d02A232228A3Cd0c734D8EaFCE01, the same address on every such chain
+STORAGE_PROOFS_RELAYER = "0x905Ff55792318d10caC11b8A3E2116dAb2082E1e"
+# Relayer of rollups governed through their native L1 data (Celo, Unichain, Robinhood)
+ROLLUP_RELAYER = "0x9090aE8009aa0b2c96defD840470A73c90A72E1e"
+
 
 @dataclass(frozen=True)
 class Chain:
@@ -17,6 +23,8 @@ class Chain:
     rpc: str
     broadcaster: bd.BaseBroadcaster
     relayer: str
+    # defaults for `broadcast`
+    params: Optional[bd.BroadcastParams] = field(default=None, compare=False)
 
     def agent_address(self, dao_agent: DAOParameters) -> str:
         return self.broadcaster.agent_address(self, dao_agent)
@@ -28,49 +36,37 @@ class Chain:
         messages: Sequence[tuple],
         params: Optional["BroadcastParams"] = None,
     ) -> None:
-        self.broadcaster.broadcast(self, dao_agent, fork_params, messages, params)
+        self.broadcaster.broadcast(
+            self, dao_agent, fork_params, messages, params or self.params
+        )
 
 
 GNOSIS = Chain(
     id=100,
     rpc=RPC_NOT_SET,
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
-)
-
-CORN = Chain(
-    id=1001,
-    rpc="https://maizenet-rpc.usecorn.com",
-    broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 INK = Chain(
     id=57073,
-    rpc=RPC_NOT_SET,
-    broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    rpc="https://rpc-gel.inkonchain.com",
+    broadcaster=bd.OPTIMISM_GENERIC,
+    relayer="0xd2002373543Ce3527023C75e7518C274A51ce712",
 )
 
 TAC = Chain(
     id=239,
     rpc="https://rpc.tac.build",
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
-)
-
-FANTOM = Chain(
-    id=250,
-    rpc=RPC_NOT_SET,
-    broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 POLYGON = Chain(
     id=137,
     rpc=RPC_NOT_SET,
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 SONIC = Chain(
@@ -82,86 +78,93 @@ SONIC = Chain(
 
 XDC = Chain(
     id=50,
-    rpc="https://rpc.xdc.org",
+    rpc="https://rpc.ankr.com/xdc",
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 BSC = Chain(
     id=56,
     rpc=RPC_NOT_SET,
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
-)
-
-MOONBEAM = Chain(
-    id=1284,
-    rpc=RPC_NOT_SET,
-    broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 HYPERLIQUID = Chain(
     id=999,
     rpc=RPC_NOT_SET,
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 KAVA = Chain(
     id=2222,
     rpc=RPC_NOT_SET,
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 CELO = Chain(
     id=42220,
-    rpc=RPC_NOT_SET,
+    rpc="https://forno.celo.org",
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=ROLLUP_RELAYER,
 )
 
 ETHERLINK = Chain(
     id=42793,
     rpc="https://node.mainnet.etherlink.com",
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 AVALANCHE = Chain(
     id=43114,
     rpc=RPC_NOT_SET,
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 AURORA = Chain(
     id=1313161554,
     rpc=RPC_NOT_SET,
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,  # not deployed yet: no Block Oracle there
 )
 
 PLUME = Chain(
     id=98866,
     rpc="https://rpc.plume.org",
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 PLASMA = Chain(
     id=9745,
     rpc="https://rpc.plasma.to",
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 MONAD = Chain(
     id=143,
     rpc="https://rpc.monad.xyz",
     broadcaster=bd.STORAGE_PROOFS,
-    relayer="0x900e54EAfE5f05683907a22A0f532D5C25302E1E",
+    relayer=STORAGE_PROOFS_RELAYER,
+)
+
+STABLE = Chain(
+    id=988,
+    rpc="https://rpc.stable.xyz",
+    broadcaster=bd.STORAGE_PROOFS,
+    relayer=STORAGE_PROOFS_RELAYER,
+)
+
+UNICHAIN = Chain(
+    id=130,
+    rpc="https://mainnet.unichain.org",
+    broadcaster=bd.STORAGE_PROOFS,
+    relayer=ROLLUP_RELAYER,
 )
 
 
@@ -199,6 +202,22 @@ ARBITRUM = Chain(
     rpc="https://arb1.arbitrum.io/rpc",
     broadcaster=bd.ARBITRUM,
     relayer="0xb7b0FF38E0A01D798B5cd395BbA6Ddb56A323830",
+)
+
+
+ROBINHOOD = Chain(
+    id=4663,
+    rpc="https://rpc.mainnet.chain.robinhood.com",
+    broadcaster=bd.ARBITRUM_GENERIC,
+    relayer=ROLLUP_RELAYER,
+    # Not set in the broadcaster yet: (Delayed Inbox on Ethereum, refund address = DAO Vault, relayer)
+    params=bd.BroadcastParams(
+        destination_data=(
+            "0x1A07cc4BD17E0118BdB54D70990D2158AbAD7a2D",
+            "0x193110Ce1542d7371e1515BD6A2E470fDefc310D",
+            ROLLUP_RELAYER,
+        )
+    ),
 )
 
 
