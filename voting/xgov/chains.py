@@ -11,8 +11,9 @@ if TYPE_CHECKING:
 RPC_NOT_SET = "RPC_NOT_SET"
 
 # XYZRelayer behind MessageDigestVerifier on Curve Block Oracle
-# 0x92C093c93D77d02A232228A3Cd0c734D8EaFCE01, the same address on every such chain
-STORAGE_PROOFS_RELAYER = "0x905Ff55792318d10caC11b8A3E2116dAb2082E1e"
+# 0x92C093c93D77d02A232228A3Cd0c734D8EaFCE01. Deployed at the same address on every chain,
+# those with another route below included: they are to be moved to it later
+STORAGE_PROOFS_RELAYER = "0xda06238040D85319Fd21b43B3c2F8Ae315F12E1e"
 # Relayer of rollups governed through their native L1 data (Celo, Unichain, Robinhood)
 ROLLUP_RELAYER = "0x9090aE8009aa0b2c96defD840470A73c90A72E1e"
 
@@ -72,7 +73,7 @@ POLYGON = Chain(
 SONIC = Chain(
     id=146,
     rpc="https://rpc.soniclabs.com",
-    broadcaster=bd.STORAGE_PROOFS,
+    broadcaster=bd.STORAGE_PROOFS_LEGACY,
     relayer="0xE5De15A9C9bBedb4F5EC13B131E61245f2983A69",
 )
 
@@ -107,7 +108,7 @@ KAVA = Chain(
 CELO = Chain(
     id=42220,
     rpc="https://forno.celo.org",
-    broadcaster=bd.STORAGE_PROOFS,
+    broadcaster=bd.STORAGE_PROOFS_LEGACY,
     relayer=ROLLUP_RELAYER,
 )
 
@@ -129,7 +130,7 @@ AURORA = Chain(
     id=1313161554,
     rpc=RPC_NOT_SET,
     broadcaster=bd.STORAGE_PROOFS,
-    relayer=STORAGE_PROOFS_RELAYER,  # not deployed yet: no Block Oracle there
+    relayer=STORAGE_PROOFS_RELAYER,
 )
 
 PLUME = Chain(
@@ -160,10 +161,17 @@ STABLE = Chain(
     relayer=STORAGE_PROOFS_RELAYER,
 )
 
+ARC = Chain(
+    id=5042,
+    rpc="https://rpc.mainnet.arc.io",
+    broadcaster=bd.STORAGE_PROOFS,
+    relayer=STORAGE_PROOFS_RELAYER,
+)
+
 UNICHAIN = Chain(
     id=130,
     rpc="https://mainnet.unichain.org",
-    broadcaster=bd.STORAGE_PROOFS,
+    broadcaster=bd.STORAGE_PROOFS_LEGACY,
     relayer=ROLLUP_RELAYER,
 )
 
