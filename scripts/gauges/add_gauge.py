@@ -5,7 +5,10 @@ from voting import vote, abi, OWNERSHIP
 RPC_URL = os.getenv("RPC_URL")
 boa.fork(RPC_URL)
 
-gauge_controller = abi.gauge_controller.at("0x2F50D538606Fa9EDD2B11E2446BEb18C9D5846bB")
+GAUGE_CONTROLLER = "0x2F50D538606Fa9EDD2B11E2446BEb18C9D5846bB"
+GAUGE_CONTROLLER_ADMIN = "0x81Bce669b6c72A46A9EEE42525eF7D1B32BEF6F8"
+
+gauge_controller = abi.gauge_controller.at(GAUGE_CONTROLLER)
 
 gauge_to_add = input("Enter the gauge you wish to add to the controller: ")
 weight = 0
@@ -22,12 +25,14 @@ except SystemExit:
 except:
     pass
 
+# Gauges are added through the GaugeControllerAdmin.
+gauge_controller_admin = abi.gauge_controller_admin.at(GAUGE_CONTROLLER_ADMIN)
 
 with vote(
     OWNERSHIP,
     f"Add gauge {gauge_to_add} to Gauge Controller with type {type_id}.",
-    live=False
 ):
-    gauge_controller.add_gauge(gauge_to_add, type_id, weight)
+    gauge_controller_admin.add_gauge(gauge_to_add, type_id, weight)
 
     assert gauge_controller.gauge_types(gauge_to_add) == type_id
+    
