@@ -31,8 +31,8 @@ gauge_controller_admin = abi.gauge_controller_admin.at(GAUGE_CONTROLLER_ADMIN)
 with vote(
     OWNERSHIP,
     f"Add gauge {gauge_to_add} to Gauge Controller with type {type_id}.",
+    live_env=None,
 ):
     gauge_controller_admin.add_gauge(gauge_to_add, type_id, weight)
 
     assert gauge_controller.gauge_types(gauge_to_add) == type_id
-    
