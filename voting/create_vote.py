@@ -18,7 +18,7 @@ from boa.util.abi import abi_decode
 
 from voting.context import use_dao, use_prepare_calldata, use_clean_prepare_calldata, get_dao
 from voting.live_env import LiveEnv
-from voting.trace import Recorder
+from vote_trace.record import recording
 
 if TYPE_CHECKING:
     from voting.xgov.chains import Chain
@@ -233,15 +233,12 @@ def vote(
     ABIContract will have its calldata captured. The payload is
     stored as a list of [target_address, calldata] pairs.
 
-    Yields the recorder of the vote (`voting.trace`): after the block it holds
-    what the vote calls, on Ethereum and on every chain it broadcasts to, as a
-    document (`.save`) and as a page (`.preview`). With VOTE_TRACE_DIR set both
-    are written there for every vote, named after the script.
+    Yields the recorder of the vote (`vote_trace.record`): what the vote calls,
+    as a document. With VOTE_TRACE_DIR set it is written there for every vote.
     """
     # TODO forbid ops like deploying contracts inside to keep the vote clean
 
     captured_actions = []
-    recorder = Recorder(dao, description)
 
     def _patched_prepare_calldata(self, *args, **kwargs):
         with use_clean_prepare_calldata():
@@ -255,13 +252,10 @@ def vote(
         def _cleanup():
             print(f"Metadata\n{description}\n")
             _generate_preview(dao, captured_actions)
-            created = _create_vote(dao, captured_actions, description, live_env)
-            recorder.vote_id = created if live_env else None  # a simulation creates no vote
-            if os.getenv("VOTE_TRACE_DIR") and recorder.complete:
-                recorder.write(os.environ["VOTE_TRACE_DIR"])
+            _create_vote(dao, captured_actions, description, live_env)
 
         # Entered first, so it closes last: the simulated execution of the vote is recorded too.
-        stack.enter_context(recorder.recording())
+        recorder = stack.enter_context(recording(dao, description))
         stack.callback(_cleanup)
 
         stack.enter_context(boa.env.prank(dao.agent)) 
@@ -270,7 +264,6 @@ def vote(
         stack.enter_context(use_prepare_calldata(_patched_prepare_calldata))
 
         yield recorder
-        recorder.complete = True
 
 
 @contextmanager
@@ -309,13 +302,11 @@ def xvote(
         stack.enter_context(boa.env.anchor())
         stack.enter_context(boa.fork(**fork_params))
 
-        agent = chain.agent_address(dao_params)
-        if Recorder.current:
-            Recorder.current.agents[(chain.id, chain.broadcaster.address.lower())] = str(agent)
-        stack.enter_context(boa.env.prank(agent))
+        stack.enter_context(boa.env.prank(chain.agent_address(dao_params)))
         stack.enter_context(use_prepare_calldata(_patched_prepare_calldata))
 
         yield
+    # TODO: how to represent xgov votes?
     chain.broadcast(dao_params, fork_params, messages, broadcaster_parameters)
 
 

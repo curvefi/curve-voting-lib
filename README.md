@@ -72,32 +72,92 @@ with vote(
 ### What a vote calls
 
 Every vote is also recorded as a call trace: its actions on Ethereum, under each broadcast the calls the agent makes
-on the destination chain, and under every call its inner calls, decoded.
+on the destination chain, and under every call its inner calls with the events they emit and the storage they write.
 
 ```sh
-# a script needs no change: the trace of each vote it builds, as vote.json and vote.html
+# a script needs no change: the trace of each vote it builds, as vote.json, vote.html and vote.txt
 VOTE_TRACE_DIR=out uv run scripts/gauges/add_gauge.py
 
-# a vote that is on chain already
-uv run python -m voting.trace ownership 1541 $RPC_URL out
+# a vote that is on chain already (an executed one is replayed on the block before its execution)
+uv run python -m vote_trace.read ownership 1541 $RPC_URL out
 
-# the page of traces written before
-uv run python -m voting.preview out/a.json out/b.json > votes.html
+# one page of traces written before; --serve puts it on localhost, where a browser wallet can send newVote
+uv run python -m vote_trace.viewer.preview out/a.json out/b.json > votes.html
+uv run python -m vote_trace.viewer.preview --serve out/a.json
+# a list for a static host: index.html, and a JSON per vote that is loaded when the vote is opened
+uv run python -m vote_trace.viewer.preview --site public out/*.json
+
+# the same rows as text, in the terminal
+uv run vote-trace out/a.json                    # every call; --script and --changes are the other views
+uv run vote-trace --depth 2 out/a.json | less -R
+uv run vote-trace --vim out/                    # walk the drafts of a directory in vim as a tree: <CR> opens a row
+uv run vote-trace                               # the latest votes, a row each (RPC_URL, or --rpc)
+uv run vote-trace 1541                          # a vote by its number: traced once, read from its file afterwards
+uv run vote-trace --vim                         # the latest votes in vim: <CR> on one traces it if it was not yet
+uv run vote-trace --calldata out/a.json         # the calldata of newVote alone, for another tool to send
 ```
 
 In a script, `with vote(...) as recorded:` gives the same: `recorded.save("vote.json")`, `recorded.preview("vote.html")`,
-`recorded.label(address, "name")`. The JSON document (`voting/trace.py`, `schema` 1) is the interface: `voting.preview`
-is the page of the library, and another interface draws the same document in its own style.
+`recorded.label(address, "name")`, and `recorded.pin()` to pin the description so that the calldata of `newVote` in
+the document is the one to send (`VOTE_TRACE_PIN=1` does it for every vote written to `VOTE_TRACE_DIR`).
 
-The page reads as a transaction trace does: a row for every call, `(who => whom).function(arguments)`. A vote is
-one row, the call of `executeVote` (of `newVote`, with its calldata to copy, while the vote is not created), so
-many votes make one list. Under a vote stand its actions, each marked with the chain it runs on: under a broadcast
-the calls of the other chain, under a call that hands calldata on (`execute` of an owner proxy) the call it
-carries. All of that is read from the script alone. Contracts are named by their verified source on Sourcify.
+The code is in two packages. `voting/` builds votes: the contracts, the chains, `vote()` and `xvote()`.
+`vote_trace/` is everything about what a vote does, as data, and about showing it:
 
-One level deeper are the inner calls and the gas that `boa` records in the simulation, folded. Storage and events
-are left to the tools made for transactions: an executed vote shows its transaction, with links to Tenderly and
-Phalcon.
+```
+vote_trace/
+  document.py   the document: its format, the script, the decoder, the check (verify)
+  names.py      names of the addresses, from the lists of Curve and the explorers
+  readings.py   how a value reads: a fee as a percentage, a gauge type by its name
+  record.py     a vote being built, recorded (vote() of voting yields the recorder)
+  read.py       a vote that is on chain, read and simulated
+  store.py      documents kept on disk (~/.cache/curve-voting-lib/votes, or VOTE_TRACE_HOME), the list of votes
+  viewer/       text.py (the vote-trace command, vim), preview.py and vote-trace.js (the browser)
+```
+
+`voting` knows of it at one point: `vote()` enters `vote_trace.record.recording` and yields its recorder. Showing a document loads neither `voting`
+nor `boa`; `record` and `read` simulate, and load both.
+
+**The document** (`vote_trace/document.py`, `schema` 2) is the interface. A call in it is written as the `callTracer` of a
+node writes it (`type`, `from`, `to`, `input`, `output`, `gas`, `gasUsed`, `value`, `error`, `calls`, `logs`), so the
+answer of `debug_traceCall` is a call of the document as it is, and tools that read such traces read these. The
+library adds keys of its own: `decoded` (function, arguments, returned values; the event of a log), `storage` (the
+slots a call writes: value before and after, and the variable where the verified source gives a layout), `carries`
+(the call that calldata hands on, as `execute(target, data)` of an owner proxy does), and `reading` on an argument
+whose value means more than its digits (`vote_trace/readings.py`): a fee as `0.02% · 2 bps`, the type of a gauge by its
+name in the Curve documentation, each with the source of the reading. Around the calls: `actions`
+(each with its `trace`, and `broadcast` with the calls of the other chain), `script`, `new_vote` (the calldata that
+creates the vote), `state`, `created`, `executed`, `chains`, and `labels`.
+
+**Names** (`vote_trace/names.py`) are kept with their source, the most trusted first, so a reader can tell a name written
+by hand from one a verified source gives: the script itself, the deployments list of the Curve documentation, pools and
+gauges of the Curve API, the symbol a token answers with, Sourcify (the implementation of a proxy too), then Etherscan
+(`ETHERSCAN_API_KEY`) and Blockscout for what nothing else names. Only chain ids and addresses are sent.
+
+**The page** (`vote_trace/viewer/vote-trace.js`, no dependencies) draws documents in the browser; `vote_trace.viewer.preview` puts
+them into one file. It reads as a transaction trace does: a row for every call, `(who => whom).function(arguments)`.
+A vote is one row, the call of `executeVote` (of `newVote` while it is not created), so many votes make one list.
+Three views: *Script* is what the script alone says, *Trace* adds every call of the simulation with events and
+storage, *Changes* is what the vote leaves behind by contract. Every name, number and function can be clicked for
+what is behind it. The page checks itself: `VoteTrace.verify` builds the script again from the actions and decodes
+every row again from its calldata, in the browser, so what is shown is what would be signed. A vote that is not
+created has a button that sends `newVote` from the wallet; one that passed, `executeVote`.
+
+**In the terminal** (`vote_trace/viewer/text.py`, the `vote-trace` command) the same rows are plain text, a row for a call,
+indented under the call that makes or carries it, so a pager, a diff or an editor reads them; it ends with the
+addresses behind the names. `--vim` walks it as a tree, the way netrw walks a directory: the votes first, `<CR>`
+opens the row under the cursor one level, `s` what the script tells under it, `O` everything, `i` hides the lines
+about a vote (`viewer/vote-trace.vim`, which uses no folds; by hand,
+`vim -S vote_trace/viewer/vote-trace.vim out/a.txt`). A vote is named by its number (`1541`, `parameter:12`,
+`1540..1546`): it is traced once (`RPC_URL` or `--rpc`, a node of Ethereum with archive state for an executed vote;
+`RPC_URL_<chain id>` for another chain) and read from its file afterwards, where an executed vote needs no node at
+all; `--fresh` traces it again. With no vote named it lists the latest ones, and in vim `<CR>` on one that was not
+traced traces it in the background. A document needs no node and nothing beyond the library, and the same check is made first:
+`vote_trace.document.verify(document)` is the check of the page in Python.
+
+An interface with its own look takes the same file (`VoteTrace.mount(element, votes)`) or draws the documents itself.
+With no document at hand, `VoteTrace.fromScript(script, {dao, abi, signatures, routes})` makes the Script view of a
+vote in the browser from the script that `getVote` returns: no node and no simulation, so no inner calls either.
 
 ### Available Scripts
 
