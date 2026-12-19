@@ -728,7 +728,7 @@
       const say = (text, cls) => { out.className = 'sent ' + (cls || 'muted'); out.replaceChildren(...[].concat(text)); };
       const button = h('button', { type: 'button', class: 'act', onclick: async () => {
         const wallet = await provider();
-        if (!wallet) return say('No wallet reaches this page here. Copy the calldata, or open the page from the library (python -m vote_trace.viewer.preview --serve vote.json), where a browser wallet can sign.');
+        if (!wallet) return say('No wallet reaches this page here. Copy the calldata, or open the page from the library (vote-trace --page vote.json), where a browser wallet can sign.');
         if (button.dataset.armed !== '1') { button.dataset.armed = '1'; button.textContent = 'Send from the wallet'; return say(verified ? 'The wallet will ask to confirm one transaction on Ethereum.' + (warning ? ' ' + warning : '') : 'The rows do not match the script: do not send.', verified && !warning ? 'muted' : 'err'); }
         try {
           const [from] = await wallet.request({ method: 'eth_requestAccounts' });

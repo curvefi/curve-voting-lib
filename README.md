@@ -94,6 +94,7 @@ uv run vote-trace --vim out/                    # walk the drafts of a directory
 uv run vote-trace                               # the latest votes, a row each (RPC_URL, or --rpc)
 uv run vote-trace 1541                          # a vote by its number: traced once, read from its file afterwards
 uv run vote-trace --vim                         # the latest votes in vim: <CR> on one traces it if it was not yet
+uv run vote-trace --page out/a.json             # the page in the browser, on localhost: the button that sends newVote
 uv run vote-trace --calldata out/a.json         # the calldata of newVote alone, for another tool to send
 ```
 

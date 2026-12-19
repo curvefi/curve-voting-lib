@@ -381,7 +381,7 @@ class Writer:
         if status_of(doc) == "draft" and new_vote:
             line = [("", "newVote on ")] + self.who("1", new_vote["to"])
             line += [("", f" with the description {new_vote['metadata']}")] if new_vote.get("metadata") else [("err", " with no description pinned (metadata is empty)")]
-            self.fact("to create", line + [("muted", f" · calldata: python -m vote_trace.viewer.text --calldata {source or 'vote.json'}")])
+            self.fact("to create", line + [("muted", f" · the page with the button: vote-trace --page {source or 'vote.json'}")])
         if status_of(doc) == "passed":
             self.fact("to execute", [("", f"it passed: anyone can call executeVote({doc['vote_id']}) on ")] + self.who("1", doc["dao"]["voting"]))
 
@@ -511,6 +511,7 @@ def main(argv=None):
     parser.add_argument("--width", type=int, help="where the description wraps")
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     parser.add_argument("--vim", action="store_true", help="walk it in vim as a tree: <CR> opens the row under the cursor")
+    parser.add_argument("--page", action="store_true", help="the page in the browser, on localhost: a draft has the button that sends newVote from the wallet")
     parser.add_argument("--calldata", action="store_true", help="only the calldata of newVote, to send with another tool")
     args = parser.parse_args(argv)
     from vote_trace import store
@@ -529,6 +530,16 @@ def main(argv=None):
         print(f"vote-trace: {error}", file=sys.stderr)
         return 2
     args.documents = [one if isinstance(one, str) else f"{one[0]}:{one[1]}" for one in chosen] or [""] * len(documents)
+    if args.page:
+        from vote_trace.viewer import preview
+
+        shown = [(doc, name) for doc, name in zip(documents, args.documents) if not doc.get("stub")]  # a page shows what was traced
+        if not shown:
+            print("vote-trace: nothing traced to show: name a vote or a document", file=sys.stderr)
+            return 2
+        names = [os.path.splitext(os.path.basename(name))[0] for _, name in shown]
+        preview.serve(preview.render(*[doc for doc, _ in shown], names=names), browse=not os.getenv("VOTE_TRACE_NO_BROWSER"))
+        return 0
     if args.calldata:
         from vote_trace.document import verify
 

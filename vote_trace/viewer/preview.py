@@ -160,8 +160,9 @@ def site(directory: str, *documents: dict, names=None, title: str = TITLE, lead:
     return path
 
 
-def serve(text: str, port: int = 8642):
-    """Serve a page on localhost, where the wallet of the browser reaches it, until interrupted."""
+def serve(text: str, port: int = 8642, browse: bool = False):
+    """Serve a page on localhost, where the wallet of the browser reaches it, until interrupted. `browse` opens
+    it in the browser. Where the port is taken, the next free one is."""
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     body = text.encode()
@@ -176,8 +177,19 @@ def serve(text: str, port: int = 8642):
         def log_message(self, *args):
             pass
 
-    server = HTTPServer(("127.0.0.1", port), Handler)
-    print(f"http://localhost:{port}  (Ctrl-C to stop)", file=sys.stderr)
+    server = None
+    for port in range(port, port + 20):
+        try:
+            server = HTTPServer(("127.0.0.1", port), Handler)
+            break
+        except OSError:
+            continue
+    assert server, "no free port on localhost for the page"
+    print(f"http://localhost:{port}  (Ctrl-C to stop)", file=sys.stderr, flush=True)
+    if browse:
+        import webbrowser
+
+        webbrowser.open(f"http://localhost:{port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
