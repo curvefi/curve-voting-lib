@@ -96,6 +96,8 @@ uv run vote-trace 1541                          # a vote by its number: traced o
 uv run vote-trace --vim                         # the latest votes in vim: <CR> on one traces it if it was not yet
 uv run vote-trace --page out/a.json             # the page in the browser, on localhost: the button that sends newVote
 uv run vote-trace --calldata out/a.json         # the calldata of newVote alone, for another tool to send
+uv run vote-trace --pin out/a.json              # the document on IPFS (PINATA_JWT): prints its key, to pass on
+uv run vote-trace --page bafkrei...             # a key is a vote to every command: the document is read from IPFS
 ```
 
 In a script, `with vote(...) as recorded:` gives the same: `recorded.save("vote.json")`, `recorded.preview("vote.html")`,
@@ -113,6 +115,7 @@ vote_trace/
   record.py     a vote being built, recorded (vote() of voting yields the recorder)
   read.py       a vote that is on chain, read and simulated
   store.py      documents kept on disk (~/.cache/curve-voting-lib/votes, or VOTE_TRACE_HOME), the list of votes
+  share.py      a document under a key (its IPFS hash): pin, fetch, check
   viewer/       text.py (the vote-trace command, vim), preview.py and vote-trace.js (the browser)
 ```
 
@@ -155,6 +158,19 @@ about a vote (`viewer/vote-trace.vim`, which uses no folds; by hand,
 all; `--fresh` traces it again. With no vote named it lists the latest ones, and in vim `<CR>` on one that was not
 traced traces it in the background. A document needs no node and nothing beyond the library, and the same check is made first:
 `vote_trace.document.verify(document)` is the check of the page in Python.
+
+**Passing a vote on.** A document is one file, and a key stands for it: its IPFS hash. `vote-trace --pin vote.json`
+puts the document on IPFS with the Pinata token that pins descriptions (`PINATA_JWT`; the description of a draft is
+pinned first, so the vote is created with its text) and prints the key. Whoever has the key reads the document from
+public gateways, asked together; where the key names the bytes themselves (`bafkrei...`, a document under 256 KiB)
+the sha-256 of what a gateway gives is checked against it, so no gateway is trusted. `VOTE_TRACE_GATEWAYS` puts
+gateways of your own first.
+
+**The page for everyone** is the same page with no vote in it: a document is pasted or dropped into it, or the
+address carries a key (`https://<page>/#bafkrei...`), and a draft has the button that sends `newVote` from the
+wallet. `.github/workflows/pages.yml` builds it (`python -m vote_trace.viewer.preview --site public`, the standard
+library alone) and puts it on GitHub Pages once Pages is set to "GitHub Actions" in the settings of the repository.
+With `VOTE_TRACE_SITE` set to its address, `--pin` prints the link beside the key.
 
 An interface with its own look takes the same file (`VoteTrace.mount(element, votes)`) or draws the documents itself.
 With no document at hand, `VoteTrace.fromScript(script, {dao, abi, signatures, routes})` makes the Script view of a

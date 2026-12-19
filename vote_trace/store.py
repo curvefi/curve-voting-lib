@@ -169,9 +169,15 @@ def latest(dao: str = "ownership", rpc: Optional[str] = None, last: int = 20) ->
 
 def select(words: list[str], dao: str = "ownership") -> list:
     """What the words of a command name: `1541`, `parameter:12`, `1540..1546` are votes, as (dao, number); a
-    directory is its documents; anything else is a file, as it stands."""
+    key of a document (`vote_trace.share`) is ("key", the key); a directory is its documents; anything else is a
+    file, as it stands."""
+    from vote_trace import share
+
     chosen: list = []
     for word in words:
+        if share.is_key(word) and not os.path.exists(word):
+            chosen.append(("key", word))
+            continue
         vote = re.fullmatch(r"(?:(ownership|parameter):)?(\d+)(?:\.\.(\d+))?", word)
         if vote:
             first, end = int(vote[2]), int(vote[3] or vote[2])

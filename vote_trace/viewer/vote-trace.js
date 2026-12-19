@@ -487,6 +487,50 @@
     return el;
   }
 
+  // ---- a document under a key: its IPFS hash (CID). Whoever has the key reads the document from a public gateway.
+
+  // Public gateways come and go, and some refuse a page of another site. They are asked together and the first
+  // that gives the bytes the key names is taken, so none of them is trusted and one that works is enough.
+  const GATEWAYS = ['https://ipfs.filebase.io/ipfs/', 'https://gateway.pinata.cloud/ipfs/', 'https://gw.ipfs-lens.dev/ipfs/', 'https://ipfs.io/ipfs/', 'https://dweb.link/ipfs/'];
+  const isKey = (text) => /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,})$/.test(text);
+
+  /** The sha-256 that a key names, where it names one of the bytes themselves (a raw CID, bafkrei…); else null:
+   *  a key of another kind names a tree of blocks, which the page does not build. */
+  function keyDigest(key) {
+    if (key[0] !== 'b') return null;
+    const alphabet = 'abcdefghijklmnopqrstuvwxyz234567', out = [];
+    let bits = 0, held = 0;
+    for (const letter of key.slice(1)) {
+      const value = alphabet.indexOf(letter);
+      if (value < 0) return null;
+      bits = (bits << 5) | value; held += 5;
+      if (held >= 8) { held -= 8; out.push((bits >> held) & 255); bits &= (1 << held) - 1; }
+    }
+    // version 1, raw bytes (0x55), sha2-256 (0x12) of 32 bytes
+    return out.length >= 36 && out[0] === 1 && out[1] === 0x55 && out[2] === 0x12 && out[3] === 0x20 ? toHex(Uint8Array.from(out.slice(4, 36))) : null;
+  }
+
+  /** The document a key names, from the first gateway that gives it: {doc, checked, from}. `checked` tells that
+   *  the bytes are those the key names; a gateway that gives other bytes is passed over. */
+  async function fromKey(key, gateways) {
+    const want = keyDigest(key);
+    const ask = async (gateway) => {
+      const host = new URL(gateway).host;
+      try {
+        const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 20000);
+        const response = await fetch(gateway + key, { signal: stop.signal });
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        clearTimeout(timer);
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        if (want && toHex(new Uint8Array(await root.crypto.subtle.digest('SHA-256', bytes))) !== want) throw new Error('gave other bytes than the key names');
+        return { doc: JSON.parse(new TextDecoder().decode(bytes)), checked: Boolean(want), from: host };
+      } catch (error) { throw new Error(host + ': ' + (error && error.message ? error.message : error)); }
+    };
+    try { return await Promise.any((gateways || GATEWAYS).map(ask)); } catch (all) {
+      throw new Error('no gateway gave the document (' + (all.errors || [all]).map((e) => e.message).join('; ') + ')');
+    }
+  }
+
   function mount(el, votes, options) {
     options = options || {};
     let S = Object.assign({}, DEFAULTS);
@@ -697,6 +741,8 @@
       if (doc.vote_id !== null && doc.vote_id !== undefined) facts.push(h('a', { href: `https://www.curve.finance/dao/ethereum/proposals/${doc.vote_id}-${doc.dao.name}` }, state === 'open' ? 'vote on curve.finance' : 'curve.finance'));
       if (facts.length) lines.push(h('p', {}, facts.map((f, i) => [i ? h('span', { class: 'muted' }, ' · ') : '', f])));
 
+      if (entry.source) lines.push(h('p', { class: 'muted' }, 'opened by the key ', h('code', {}, entry.source.key), ` from ${entry.source.from} · `,
+        entry.source.checked ? h('span', { class: 'ok' }, '✓ the document is the one the key names (sha-256)') : 'a key of this kind is not checked against the document here: the check of the rows below is what holds'));
       const result = verify(doc);
       const hash = doc.script_hash || toHex(keccak256(fromHex(doc.script)));
       const sim = doc.simulation && doc.simulation.block ? `simulated on block ${group3(String(doc.simulation.block))} of Ethereum` : hd.calls > hd.actions ? 'simulated' : 'not simulated: read from the script alone';
@@ -853,8 +899,59 @@
           h('b', {}, 'Rows'), toggle('events', 'events'), toggle('storage', 'storage writes'), toggle('statics', 'static calls'), toggle('gas', 'gas'),
           toggle('senders', 'sender of every call'), toggle('full', 'whole addresses'),
           h('b', {}, 'Names from'), SOURCES.map(source))));
+    // ---- opening a vote: a document pasted or dropped, or the key of one
+
+    const said = h('span', { class: 'muted small said' });
+    const say = (text, cls) => { said.className = 'small said ' + (cls || 'muted'); said.textContent = text; };
+    function add(doc, name, source) {
+      if (!doc || typeof doc !== 'object' || !Array.isArray(doc.actions) || !doc.dao) throw new Error('not the document of a vote');
+      const entry = { doc: norm(doc), src: null, name: name || '', source: source || null };
+      entry.head = head(entry.doc);
+      let key = source ? source.key : (entry.head.key || name || 'pasted').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      while (nodes.some((n) => n.id === key)) key += '-x';
+      entry.key = key;
+      const node = voteNode(entry);
+      entries.unshift(entry); nodes.unshift(node); list.prepend(node);
+      node._build(); node.open = true;
+      empty.hidden = true;
+      if (node.scrollIntoView) node.scrollIntoView({ block: 'start' });
+      return node;
+    }
+    async function openKey(key) {
+      const have = nodes.find((n) => n.id === key);
+      if (have) { await have._build(); have.open = true; return have; }
+      say(`reading ${key} from IPFS…`);
+      try {
+        const found = await fromKey(key, options.gateways);
+        const node = add(found.doc, '', { key, checked: found.checked, from: found.from });
+        say('');
+        if (root.history && root.location && root.location.hash.slice(1) !== key) root.history.replaceState(null, '', '#' + key); // the address is the one to pass on
+        return node;
+      } catch (error) { say(`${key}: ${error.message}`, 'err'); }
+    }
+    async function openText(text, name) {
+      text = (text || '').trim();
+      if (!text) return;
+      if (isKey(text)) return openKey(text);
+      try {
+        add(JSON.parse(text), name || '');
+        box.value = '';
+        say('Opened from the text: nothing left this page. To pass it on by a key: vote-trace --pin vote.json');
+      } catch (error) { say('Neither a document (JSON) nor a key: ' + error.message, 'err'); }
+    }
+    const box = h('input', { type: 'text', id: 'vt-open', placeholder: 'paste a document (JSON) or its key, or drop a file', 'aria-label': 'Open a vote', autocomplete: 'off', spellcheck: 'false',
+      onpaste: (e) => { const text = e.clipboardData && e.clipboardData.getData('text'); if (text) { e.preventDefault(); box.value = text.length > 80 ? '' : text.trim(); openText(text); } },
+      onkeydown: (e) => { if (e.key === 'Enter') openText(box.value); } });
+    const file = h('input', { type: 'file', accept: '.json,application/json', hidden: true, 'aria-label': 'A document to open',
+      onchange: async (e) => { for (const f of e.target.files) openText(await f.text(), f.name.replace(/\.json$/, '')); e.target.value = ''; } });
+    const bar = options.open ? h('div', { class: 'tools open' }, box, h('button', { type: 'button', class: 'plain', onclick: () => openText(box.value) }, 'Open'),
+      h('button', { type: 'button', class: 'plain', onclick: () => file.click() }, 'File…'), file, said) : '';
+    if (options.open) {
+      el.addEventListener('dragover', (e) => { e.preventDefault(); });
+      el.addEventListener('drop', async (e) => { e.preventDefault(); for (const f of e.dataTransfer.files) openText(await f.text(), f.name.replace(/\.json$/, '')); });
+    }
     el.classList.add('vt');
-    el.replaceChildren(hover, pinned, tools, h('div', { class: 'trace' }, list, empty), pop);
+    el.replaceChildren(...[hover, pinned, bar, tools, h('div', { class: 'trace' }, list, empty), pop].filter(Boolean));
 
     // ---- clicking a value
 
@@ -945,16 +1042,19 @@
     });
 
     const goto = async () => {
-      const target = root.location && root.location.hash ? nodes.find((n) => n.id === root.location.hash.slice(1)) : null;
+      const hash = root.location && root.location.hash ? decodeURIComponent(root.location.hash.slice(1)) : '';
+      const target = hash ? nodes.find((n) => n.id === hash) : null;
       if (target) { await target._build(); target.open = true; if (target.scrollIntoView) target.scrollIntoView({ block: 'start' }); }
+      else if (options.open && isKey(hash)) await openKey(hash); // the address carries the key of a document
     };
     root.addEventListener('hashchange', goto);
     if (nodes.length <= 3) nodes.forEach((n) => { n._build(); n.open = true; });
     goto();
-    return { entries, nodes };
+    if (options.open && !nodes.length) { empty.hidden = false; empty.textContent = 'No vote here yet: paste the document of one above, or its key.'; }
+    return { entries, nodes, add, openKey, openText };
   }
 
-  const api = { keccak256, selectorOf, decodeAbi, splitTypes, buildScript, newVoteCalldata, toHex, fromHex, toChecksum, parseScript, fromScript, norm, head, status, verify, changes, compact, readings, mount };
+  const api = { keccak256, selectorOf, decodeAbi, splitTypes, buildScript, newVoteCalldata, toHex, fromHex, toChecksum, parseScript, fromScript, norm, head, status, verify, changes, compact, readings, isKey, keyDigest, fromKey, mount };
   root.VoteTrace = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

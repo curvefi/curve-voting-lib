@@ -53,7 +53,9 @@ def _description(metadata: str) -> str:
     """The text behind `ipfs:<hash>`, from a public gateway; the metadata itself if it cannot be read."""
     if not metadata.startswith("ipfs:"):
         return metadata
-    for gateway in ("https://ipfs.io/ipfs/", "https://dweb.link/ipfs/", "https://gateway.pinata.cloud/ipfs/"):
+    from vote_trace import share
+
+    for gateway in share.gateways():
         try:
             text = requests.get(gateway + metadata[5:], timeout=15).json().get("text")
         except Exception:

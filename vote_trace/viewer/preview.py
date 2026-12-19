@@ -33,6 +33,15 @@ LEAD = (
 )
 
 
+NOTE = (
+    "A document is what the library writes for a vote it builds (<code>VOTE_TRACE_DIR=out python script.py</code>). "
+    "Pasted or dropped here, it does not leave this page. Its key is its IPFS hash "
+    "(<code>vote-trace --pin out/vote.json</code>): this page with <code>#key</code> after its address opens the vote, "
+    "read from public gateways and checked against the key. Whatever the source, the rows are derived again from "
+    "the calldata that would be signed."
+)
+
+
 def _id(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "vote"
 
@@ -111,11 +120,11 @@ def page(votes: list[dict], title: str = TITLE, lead: str = LEAD, note: str = ""
 <header><h1>{esc(title)}</h1>
 <p class="muted">{esc(lead)}</p></header>
 <div id="votes"></div>
-<footer>{note}</footer>
+<footer>{note or NOTE}</footer>
 </main>
 <script type="application/json" id="votes-data">{_json(votes)}</script>
 <script>{_asset("vote-trace.js")}</script>
-<script>VoteTrace.mount(document.getElementById("votes"), JSON.parse(document.getElementById("votes-data").textContent));</script>
+<script>VoteTrace.mount(document.getElementById("votes"), JSON.parse(document.getElementById("votes-data").textContent), {{open: true}});</script>
 </body></html>
 """
 
@@ -203,7 +212,7 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     mode = argv.pop(0) if argv and argv[0] in ("--serve", "--site") else ""
     directory = argv.pop(0) if mode == "--site" and argv else ""
-    if not argv:
+    if not argv and not directory:  # a site with no document is the page alone: a vote is pasted into it, or opened by its key
         print(main.__doc__)
         return 1
     documents = [json.load(open(path)) for path in argv]

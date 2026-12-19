@@ -481,9 +481,45 @@ def _document(chosen, rpc: Optional[str], fresh: bool = False) -> dict:
         return json.load(sys.stdin)
     if isinstance(chosen, str):
         return json.load(open(chosen))
-    from vote_trace import store
+    from vote_trace import share, store
 
+    if chosen[0] == "key":
+        return share.fetch(chosen[1])
     return store.load(*chosen, rpc=rpc, rpcs=_rpcs(), fresh=fresh, tell=lambda text: print(f"vote-trace: {text}", file=sys.stderr, flush=True))
+
+
+def _pin(chosen: list, documents: list[dict]) -> int:
+    """Put documents on IPFS and print the key of each. A draft whose description is not pinned gets it pinned
+    first, and its file written again: with no metadata a vote is created with no text."""
+    from vote_trace import share
+    from vote_trace.document import new_vote_calldata, verify
+
+    try:  # the token may stand in the .env of the project, where `voting` reads it
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except ImportError:
+        pass
+    for one, doc in zip(chosen, documents):
+        name = one if isinstance(one, str) else f"{one[0]}:{one[1]}"
+        try:
+            assert not doc.get("stub"), "not traced: name the vote or its document"
+            failed = [c["text"] for c in verify(doc)["checks"] if not c["ok"]]
+            assert not failed, f"the rows do not match the script, nothing to pass on: {failed[0]}"
+            if status_of(doc) == "draft" and not doc["new_vote"].get("metadata") and doc.get("description"):
+                from voting.create_vote import _pin_to_ipfs
+
+                doc["new_vote"]["metadata"] = _pin_to_ipfs(doc["description"])
+                doc["new_vote"]["data"] = "0x" + new_vote_calldata(bytes.fromhex(doc["script"][2:]), doc["new_vote"]["metadata"]).hex()
+                if isinstance(one, str) and one != "-":
+                    json.dump(doc, open(one, "w"))
+                print(f"vote-trace: {name}: the description is pinned ({doc['new_vote']['metadata']})", file=sys.stderr)
+            key = share.pin(doc)
+        except (AssertionError, ValueError, OSError) as error:
+            print(f"vote-trace: {name}: {error}", file=sys.stderr)
+            return 1
+        print(key if not share.link(key) else f"{key}  {share.link(key)}")
+    return 0
 
 
 def main(argv=None):
@@ -513,6 +549,7 @@ def main(argv=None):
     parser.add_argument("--vim", action="store_true", help="walk it in vim as a tree: <CR> opens the row under the cursor")
     parser.add_argument("--page", action="store_true", help="the page in the browser, on localhost: a draft has the button that sends newVote from the wallet")
     parser.add_argument("--calldata", action="store_true", help="only the calldata of newVote, to send with another tool")
+    parser.add_argument("--pin", action="store_true", help="put the documents on IPFS (PINATA_JWT) and give the key of each, to pass on in place of the document")
     args = parser.parse_args(argv)
     from vote_trace import store
 
@@ -529,7 +566,9 @@ def main(argv=None):
     except (AssertionError, OSError, ValueError, KeyError) as error:
         print(f"vote-trace: {error}", file=sys.stderr)
         return 2
-    args.documents = [one if isinstance(one, str) else f"{one[0]}:{one[1]}" for one in chosen] or [""] * len(documents)
+    args.documents = [one if isinstance(one, str) else one[1] if one[0] == "key" else f"{one[0]}:{one[1]}" for one in chosen] or [""] * len(documents)
+    if args.pin:
+        return _pin(chosen, documents)
     if args.page:
         from vote_trace.viewer import preview
 

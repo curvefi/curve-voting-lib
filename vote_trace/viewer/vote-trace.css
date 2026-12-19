@@ -40,6 +40,9 @@ a { color: var(--accent); text-underline-offset: 2px; }
 .seg button:hover { background: var(--hover); }
 .seg button[aria-pressed="true"] { background: var(--fg); color: var(--surface); }
 .tools input[type="search"] { font: inherit; color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 3px 8px; width: 220px; max-width: 100%; }
+.tools input[type="text"] { font: inherit; font-family: var(--mono); color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 3px 8px; width: 440px; max-width: 100%; }
+.tools button.plain { border: 1px solid var(--line); border-radius: 4px; background: var(--surface); padding: 3px 9px; }
+.tools button.plain:hover { background: var(--hover); }
 .menu { position: relative; }
 .menu > summary { list-style: none; cursor: pointer; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); padding: 3px 9px; }
 .menu > summary::-webkit-details-marker { display: none; }

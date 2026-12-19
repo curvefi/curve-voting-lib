@@ -9,7 +9,7 @@ from eth_abi import encode
 from eth_utils import keccak
 
 from voting.config import OWNERSHIP
-from vote_trace import readings, store
+from vote_trace import readings, share, store
 from vote_trace.viewer import text
 from vote_trace.viewer.preview import head, render, site, status
 from vote_trace.document import Decoder, _carries, _frame, _hashed, _key_types, _layout, _mapping, verify, evm_script, new_vote_calldata, parse_actions, parse_script
@@ -327,6 +327,63 @@ def test_text_tells_a_draft_how_it_is_created_and_refuses_what_does_not_match(ca
     assert text.main(["ownership:1", "--rpc", ""]) == 2, "a vote of the chain needs a node"
 
 
+def raw_key(data: bytes) -> str:
+    """The key IPFS gives bytes kept as one block: version 1, raw, sha2-256."""
+    import base64, hashlib
+
+    return "b" + base64.b32encode(b"\x01\x55\x12\x20" + hashlib.sha256(data).digest()).decode().lower().rstrip("=")
+
+
+def test_a_key_names_a_document_and_bytes_it_does_not_name_are_passed_over(monkeypatch, capsys, tmp_path):
+    doc = document()
+    data = json.dumps(doc).encode()
+    key = raw_key(data)
+    assert share.is_key(key) and share.is_key("Qm" + "a" * 44) and not share.is_key("1541") and not share.is_key("vote.json")
+    assert share.digest(key).hex() == __import__("hashlib").sha256(data).hexdigest() and share.digest("Qm" + "a" * 44) is None
+    assert store.select([key, "7"]) == [("key", key), ("ownership", 7)]
+
+    class Answer:
+        def __init__(self, content):
+            self.content = content
+
+        def raise_for_status(self):
+            pass
+
+    asked = []
+    monkeypatch.setattr(share.requests, "get", lambda url, timeout: asked.append(url) or Answer(b"{}" if "liar" in url else data))
+    assert share.fetch(key, ("https://liar.example/ipfs/", "https://fair.example/ipfs/")) == doc, "the gateway that lies is passed over"
+    assert asked == ["https://liar.example/ipfs/" + key, "https://fair.example/ipfs/" + key]
+    with pytest.raises(AssertionError, match="other bytes"):
+        share.fetch(key, ("https://liar.example/ipfs/",))
+    monkeypatch.setattr(share, "GATEWAYS", ())
+    monkeypatch.setenv("VOTE_TRACE_GATEWAYS", "https://fair.example/ipfs")
+    assert text.main(["--color", "never", key]) == 0 and "newVote on" in capsys.readouterr().out, "a key is a vote to the command"
+
+    monkeypatch.delenv("PINATA_JWT", raising=False)
+    monkeypatch.chdir(tmp_path)  # no .env of a project here
+    path = tmp_path / "draft.json"
+    doc["new_vote"]["metadata"] = "ipfs:described"
+    doc["new_vote"]["data"] = "0x" + new_vote_calldata(bytes.fromhex(doc["script"][2:]), "ipfs:described").hex()
+    path.write_text(json.dumps(doc))
+    assert text.main(["--pin", str(path)]) == 1 and "PINATA_JWT is not set" in capsys.readouterr().err
+    monkeypatch.setenv("PINATA_JWT", "token")
+    monkeypatch.setenv("VOTE_TRACE_SITE", "https://votes.example/")
+    sent = {}
+
+    class Pinned:
+        ok = True
+
+        def json(self):
+            return {"IpfsHash": key}
+
+    monkeypatch.setattr(share.requests, "post", lambda url, json, headers, timeout: sent.update(url=url, body=json, headers=headers) or Pinned())
+    assert text.main(["--pin", str(path)]) == 0 and capsys.readouterr().out.split() == [key, "https://votes.example/#" + key]
+    assert sent["body"]["pinataContent"] == doc and sent["headers"] == {"Authorization": "Bearer token"} and sent["body"]["pinataOptions"] == {"cidVersion": 1}
+    doc["actions"][0]["trace"]["decoded"]["args"][0]["value"] = "6"
+    path.write_text(json.dumps(doc))
+    assert text.main(["--pin", str(path)]) == 1 and "do not match the script" in capsys.readouterr().err, "what does not check is not passed on"
+
+
 # ---- the page's own reading of a document, run in Node where there is one
 
 VIEWER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "vote_trace", "viewer", "vote-trace.js")
@@ -334,7 +391,7 @@ node = pytest.mark.skipif(not shutil.which("node"), reason="needs Node")
 
 
 def in_node(script, *documents):
-    code = f"const V = require({json.dumps(VIEWER)}); const docs = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(JSON.stringify((() => {{ {script} }})()));"
+    code = f"const V = require({json.dumps(VIEWER)}); const docs = JSON.parse(require('fs').readFileSync(0, 'utf8')); (async () => {{ {script} }})().then((out) => console.log(JSON.stringify(out)), (error) => {{ console.error(error); process.exit(1); }});"
     done = subprocess.run(["node", "-e", code], input=json.dumps(list(documents)), capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)
@@ -418,3 +475,21 @@ def test_a_vote_is_read_from_its_file_and_a_list_tells_the_others_in_a_row(monke
     assert text.main(["8"]) == 2 and "not traced yet" in capsys.readouterr().err
     stub = {"schema": 2, "stub": True, "vote_id": 8, "state": {**state, "executed": False, "open": True, "start": 2**40}, "actions": [], "dao": {"name": "ownership"}, "description": "Set\nit"}
     assert text.render(stub, document(7, state=state)).splitlines()[:2] == ["ownership 8 · open · not traced · Set", text.render(document(7, state=state)).splitlines()[0]]
+
+
+@node
+def test_page_reads_a_document_by_its_key_and_checks_the_bytes():
+    doc = document()
+    data = json.dumps(doc)
+    key = raw_key(data.encode())
+    script = """
+      const seen = [];
+      globalThis.fetch = async (url) => { seen.push(url); const body = url.includes('liar') ? '{}' : docs[1]; return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(body).buffer }; };
+      const key = docs[2], found = await V.fromKey(key, ['https://liar.example/ipfs/', 'https://fair.example/ipfs/']);
+      let refused = '';
+      try { await V.fromKey(key, ['https://liar.example/ipfs/']); } catch (error) { refused = error.message; }
+      const other = await V.fromKey('Qm' + 'a'.repeat(44), ['https://fair.example/ipfs/']);
+      return [V.isKey(key), V.isKey('1541'), V.keyDigest(key), found.checked, found.from, V.verify(V.norm(found.doc)).ok, seen.length, refused.includes('other bytes'), other.checked];
+    """
+    digest = __import__("hashlib").sha256(data.encode()).hexdigest()
+    assert in_node(script, doc, data, key) == [True, False, "0x" + digest, True, "fair.example", True, 4, True, False]

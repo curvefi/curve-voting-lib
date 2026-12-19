@@ -6,6 +6,7 @@
     record.py     a vote that is being built, recorded as a document (`vote()` of `voting` yields the recorder)
     read.py       a vote that is on chain, read and simulated
     store.py      the documents kept on disk, and the list of the latest votes
+    share.py      a document under a key (its IPFS hash), to pass the key on and not the document
     viewer/       what shows a document: text.py for the terminal (the `vote-trace` command, and vim),
                   preview.py and vote-trace.js for the browser
 
