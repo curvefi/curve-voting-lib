@@ -26,7 +26,7 @@ from voting import context
 from vote_trace import names, readings
 from voting.config import DAOParameters
 from vote_trace.document import (
-    _addresses, _carries, CHAINS, _contracts, _dao_name, Decoder, ETHEREUM, evm_script, fetch_contract, _find,
+    _addresses, _carries, CHAINS, _contracts, _dao_name, Decoder, ETHEREUM, evm_script, facts, fetch_contract, _find,
     _frame, _hashed, lookup_signatures, _nested, new_vote_calldata, _precompile, _routes, SCHEMA,
     _selector, _selectors, _stub, _targets, _types,
 )  # fmt: skip
@@ -385,7 +385,9 @@ class Recorder:
 
     def write(self, directory: str, name: Optional[str] = None):
         """`<name>.json`, `<name>.html` and `<name>.txt` into a directory; the name is the script's by default.
-        The text is the page for a terminal (`vote_trace.viewer.text`); `vote-trace --vim <name>.json` walks it in vim."""
+        The JSON is the facts of the vote (`vote_trace.document.facts`): what is passed on, small enough for a key
+        that is checked. The page and the text show the whole of this simulation; `vote-trace <name>.json` and the
+        public page read the facts again."""
         from vote_trace.viewer import text
         from vote_trace.viewer.preview import render
 
@@ -398,7 +400,7 @@ class Recorder:
             self.pin()
         self.resolve()
         document = self.trace()
-        json.dump(document, open(os.path.join(directory, name + ".json"), "w"))
+        json.dump(facts(document), open(os.path.join(directory, name + ".json"), "w"))
         open(os.path.join(directory, name + ".html"), "w").write(render(document))
         open(os.path.join(directory, name + ".txt"), "w").write(text.render(document, names=[name + ".json"]))
         return document

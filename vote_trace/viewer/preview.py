@@ -34,11 +34,11 @@ LEAD = (
 
 
 NOTE = (
-    "A document is what the library writes for a vote it builds (<code>VOTE_TRACE_DIR=out python script.py</code>). "
-    "Pasted or dropped here, it does not leave this page. Its key is its IPFS hash "
-    "(<code>vote-trace --pin out/vote.json</code>): this page with <code>#key</code> after its address opens the vote, "
-    "read from public gateways and checked against the key. Whatever the source, the rows are derived again from "
-    "the calldata that would be signed."
+    "The facts of a vote are what the library writes for a vote it checked (<code>vote-trace vote.py --facts</code>): "
+    "the call that creates it, and the script its author wrote it as, with its checks. Pasted or dropped here, they do not leave this page; the page "
+    "reads the calls from the calldata that would be signed, and asks the Curve docs and Sourcify for names and ABIs "
+    "(chain ids and addresses are sent). Their key is their IPFS hash (<code>vote-trace vote.py --pin</code>): this "
+    "page with <code>#key</code> after its address opens the vote, read from public gateways and checked against the key."
 )
 
 
@@ -124,7 +124,7 @@ def page(votes: list[dict], title: str = TITLE, lead: str = LEAD, note: str = ""
 </main>
 <script type="application/json" id="votes-data">{_json(votes)}</script>
 <script>{_asset("vote-trace.js")}</script>
-<script>VoteTrace.mount(document.getElementById("votes"), JSON.parse(document.getElementById("votes-data").textContent), {{open: true, debugTemplate: {_json(_asset("debug.py"))}}});</script>
+<script>VoteTrace.mount(document.getElementById("votes"), JSON.parse(document.getElementById("votes-data").textContent), {{open: true}});</script>
 </body></html>
 """
 
@@ -134,8 +134,9 @@ def _keys(documents, names) -> list[str]:
     number is not written before the description again."""
     keys: list[str] = []
     for i, doc in enumerate(documents):
-        assert doc.get("schema") in (1, 2), "unknown trace schema"
-        own = f"{doc['dao']['name']}-{doc['vote_id']}" if doc.get("vote_id") is not None else f"vote-{i + 1}"
+        assert doc.get("schema") in (1, 2, 3), "unknown schema of a vote"
+        dao = doc["dao"] if isinstance(doc["dao"], str) else doc["dao"]["name"]  # the facts of a vote name a DAO of Curve
+        own = f"{dao}-{doc['vote_id']}" if doc.get("vote_id") is not None else f"vote-{i + 1}"
         key = _id(names[i] if i < len(names) else own)
         if i < len(names) and key == _id(own):
             names[i] = ""

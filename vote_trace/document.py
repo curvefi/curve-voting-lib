@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from voting.config import DAOParameters
 
 SCHEMA = 2
+FACTS = 3  # the schema of the facts of a vote: what is passed on, and read into a document by whoever opens it
 ETHEREUM = 1
 # Name and explorer of a chain, for whoever renders a trace.
 CHAINS = {
@@ -551,6 +552,66 @@ def _addresses(node, into: set, kind: str = ""):
         into.add(node)
 
 
+# ---- the facts of a vote
+
+
+def _script_rows(view: dict):
+    """(chain id, frame) of every call the script tells of: the actions, the messages of broadcasts, and under
+    each the call its calldata hands on."""
+
+    def under(frame: dict, chain_id):
+        yield chain_id, frame
+        for carried in frame.get("carries") or []:
+            yield from under(carried, chain_id)
+
+    for action in view["actions"]:
+        yield from under(action["trace"], ETHEREUM)
+        for call in (action.get("broadcast") or {}).get("calls", []):
+            yield from under(call, action["broadcast"]["chain"])
+
+
+def source_selectors(chain_id: int, address: str) -> set[str]:
+    """The selectors of the functions that the verified source of a contract names (Sourcify)."""
+    return {
+        "0x" + _selector(f"{entry['name']}({','.join(_types(entry['inputs']))})").hex()
+        for entry in fetch_abi(chain_id, address) if entry.get("type") == "function"
+    }  # fmt: skip
+
+
+def facts(view: dict, public=source_selectors) -> dict:
+    """The facts of a vote (schema 3) from its document: what cannot be found again without them, and no more.
+
+    `new_vote`: the call that creates the vote; its script and its description are inside. `debug`: the vote as
+    its author wrote it, a short script of Python with its checks (`vote_trace.write`). And what no public source tells:
+    `names` given by hand; `functions`, the signature and the argument names of the calls of the script that
+    `public(chain_id, address)` does not name; `routes`, the chain of a broadcaster whose call names none.
+    Whoever opens the facts reads the calls and looks up the rest (`vote_trace.read.from_facts`, the page)."""
+    if view.get("facts"):  # read from facts: they are kept as they came, with the call as it is now
+        return {**view["facts"], "new_vote": {"to": view["new_vote"]["to"], "data": view["new_vote"]["data"]}}
+    dao, named = view["dao"], daos().get(view["dao"]["name"])
+    known = bool(named) and (named.agent.lower(), named.voting.lower()) == (dao["agent"].lower(), dao["voting"].lower())
+    out = {"schema": FACTS, "dao": dao["name"] if known else dao, "description": view.get("description", "")}
+    out.update({key: view[key] for key in ("vote_id", "state", "created", "executed") if view.get(key) is not None})
+    out["new_vote"] = {"to": view["new_vote"]["to"], "data": view["new_vote"]["data"]}
+    names, functions, routes = {}, {}, {}
+    own = {dao["agent"].lower(), dao["voting"].lower()} if known else set()  # a reader knows the DAOs of Curve
+    for chain, addresses in (view.get("labels") or {}).items():
+        for address, found in addresses.items():
+            if found and found[0]["source"] == "label" and not (chain == str(ETHEREUM) and address in own):
+                names.setdefault(chain, {})[address] = found[0]["name"]
+    for chain_id, frame in _script_rows(view):
+        decoded = frame.get("decoded") or {}
+        if decoded.get("args") is not None and not (chain_id and frame["input"][:10].lower() in public(chain_id, frame["to"])):
+            functions[decoded["signature"]] = {"signature": decoded["signature"], "names": [a["name"] for a in decoded["args"]]}
+    for action in view["actions"]:
+        args = (action["trace"].get("decoded") or {}).get("args") or []
+        if action.get("broadcast") and action["broadcast"]["chain"] and not any(a["name"].strip("_") == "chain_id" for a in args):
+            routes[action["to"].lower()] = action["broadcast"]["chain"]
+    found = {"debug": view.get("debug"), "names": names, "functions": list(functions.values()), "routes": routes}
+    out.update({key: value for key, value in found.items() if value})
+    return out
+
+
 # ---- what a recorder asks
 
 
@@ -560,10 +621,15 @@ def _routes() -> list:
     return [c for c in vars(chains).values() if isinstance(c, chains.Chain)]
 
 
-def _dao_name(dao: DAOParameters) -> str:
+def daos() -> dict:
+    """The DAOs of Curve by name: what the facts of a vote name instead of writing addresses."""
     from voting.config import OWNERSHIP, PARAMETER
 
-    return {OWNERSHIP: "ownership", PARAMETER: "parameter"}.get(dao, "dao")
+    return {"ownership": OWNERSHIP, "parameter": PARAMETER}
+
+
+def _dao_name(dao: DAOParameters) -> str:
+    return next((name for name, known in daos().items() if known == dao), "dao")
 
 
 def verify(document: dict) -> dict:

@@ -142,6 +142,31 @@
   const uint = (n) => fromHex(BigInt(n).toString(16).padStart(64, '0'));
   const EXECUTE = 'execute(address,uint256,bytes)';
   const NEW_VOTE = 'newVote(bytes,string,bool,bool)';
+  // What the page knows by itself, so that no document has to tell it: the DAOs of Curve, the chains, and the names
+  // the Curve docs list the chains under. The same tables as in Python (voting/config.py, vote_trace/document.py,
+  // vote_trace/names.py): a test holds them equal.
+  const DAOS = {
+    ownership: { agent: '0x40907540d8a6C65c637785e8f8B742ae6b0b9968', voting: '0xE478de485ad2fe566d49342Cbd03E49ed7DB3356' },
+    parameter: { agent: '0x4eeb3ba4f221ca16ed4a0cc7254e2e32df948c5f', voting: '0xbcff8b0b9419b9a88c44546519b1e909cf330399' },
+  };
+  const CHAINS = {
+    1: ['Ethereum', 'https://etherscan.io'], 10: ['Optimism', 'https://optimistic.etherscan.io'], 50: ['XDC', 'https://xdcscan.com'],
+    56: ['BSC', 'https://bscscan.com'], 100: ['Gnosis', 'https://gnosisscan.io'], 130: ['Unichain', 'https://uniscan.xyz'],
+    137: ['Polygon', 'https://polygonscan.com'], 143: ['Monad', 'https://monadscan.com'], 146: ['Sonic', 'https://sonicscan.org'],
+    196: ['X Layer', 'https://www.oklink.com/x-layer/evm'], 239: ['TAC', 'https://explorer.tac.build'], 252: ['Fraxtal', 'https://fraxscan.com'],
+    988: ['Stable', 'https://stablescan.xyz'], 999: ['HyperEVM', 'https://hyperevmscan.io'], 2222: ['Kava', 'https://kavascan.com'],
+    4663: ['Robinhood', 'https://robinhoodchain.blockscout.com'], 5000: ['Mantle', 'https://mantlescan.xyz'], 5042: ['Arc', 'https://explorer.arc.io'],
+    8453: ['Base', 'https://basescan.org'], 9745: ['Plasma', 'https://plasmascan.to'], 42161: ['Arbitrum', 'https://arbiscan.io'],
+    42220: ['Celo', 'https://celoscan.io'], 42793: ['Etherlink', 'https://explorer.etherlink.com'], 43114: ['Avalanche', 'https://snowscan.xyz'],
+    57073: ['Ink', 'https://explorer.inkonchain.com'], 98866: ['Plume', 'https://explorer.plume.org'], 167000: ['Taiko', 'https://taikoscan.io'],
+    1313161554: ['Aurora', 'https://explorer.aurora.dev'],
+  };
+  const DOCS_CHAINS = { ethereum: 1, optimism: 10, xdc: 50, bsc: 56, gnosis: 100, xdai: 100, unichain: 130, polygon: 137, monad: 143, sonic: 146, 'x-layer': 196, tac: 239, fantom: 250, fraxtal: 252, stable: 988, hyperliquid: 999, moonbeam: 1284, kava: 2222, robinhood: 4663, mantle: 5000, arc: 5042, base: 8453, plasma: 9745, arbitrum: 42161, celo: 42220, etherlink: 42793, avalanche: 43114, ink: 57073, plume: 98866, taiko: 167000, aurora: 1313161554 };
+  const chainOf = (id) => (CHAINS[id] ? { name: CHAINS[id][0], explorer: CHAINS[id][1] } : { name: 'chain ' + id, explorer: '' });
+  // Code that runs a script of calls the way the voting contract does: every [target, length, calldata] after the
+  // first four bytes is called in turn, and a failed call reverts with its reason. A simulation puts it in place of
+  // the code of the voting contract, so the calls come from where they would. Assembly: tests/test_trace.py.
+  const RUNNER = '0x60045b80361115603857803560601c816014013560e01c8083601801600037600060008260006000865af115603a579050016018016002565b005b3d600060003e3d6000fd';
   /** The script of an Aragon vote whose every action is `execute(target, value, calldata)` of the agent. */
   function buildScript(agent, actions) {
     const parts = [fromHex('00000001')];
@@ -184,54 +209,110 @@
     }
     return calls;
   }
-  /** The document of a vote from its script alone, with no node and no simulation: what the Script view shows.
-   *  `options`: dao {name, agent, voting}; abi (entries of any contracts the vote may call) and signatures
-   *  ({selector: "name(types)"}) to name functions; routes ({broadcaster: chain id}) for broadcasters that serve one
-   *  chain; vote_id, description, metadata, chains, labels as they are known. */
-  function fromScript(script, options) {
-    const o = options || {}, known = new Map();
-    for (const [selector, signature] of Object.entries(o.signatures || {})) known.set(selector.toLowerCase(), { signature, names: [] });
-    for (const entry of o.abi || []) {
+  /** What is known of functions, by selector: {signature, names, outputs}. Of `options`: signatures ({selector:
+   *  "name(types)"}), functions ([{signature, names}]) and abi (entries of contracts); the later is believed first. */
+  function knownFunctions(options) {
+    const known = new Map();
+    for (const [selector, signature] of Object.entries(options.signatures || {})) known.set(selector.toLowerCase(), { signature, names: [] });
+    for (const f of options.functions || []) known.set(selectorOf(f.signature), f);
+    for (const entry of options.abi || []) {
       if (entry.type !== 'function') continue;
       const signature = `${entry.name}(${typesOf(entry.inputs).join(',')})`;
-      known.set(selectorOf(signature), { signature, names: entry.inputs.map((i) => i.name || '') });
+      known.set(selectorOf(signature), { signature, names: entry.inputs.map((i) => i.name || ''), outputs: (entry.outputs || []).map((o) => ({ name: o.name || '', type: typesOf([o])[0] })) });
     }
-    const decode = (input) => {
-      const entry = known.get(input.slice(0, 10).toLowerCase());
-      if (!entry || input.length < 10) return null;
-      const name = entry.signature.slice(0, entry.signature.indexOf('(')), types = splitTypes(entry.signature.slice(entry.signature.indexOf('(') + 1, -1));
+    return known;
+  }
+  /** How the calls of contracts are read: `reader(options)(chain, to)` is what is known of the functions of one
+   *  contract, its own verified ABI first (`options.contracts`: {"chain:address": entries}). The same signature has
+   *  other argument names in another contract. */
+  function reader(options) {
+    const all = knownFunctions(options), own = new Map();
+    return (chain, to) => {
+      const key = chain + ':' + (to || '').toLowerCase(), abi = (options.contracts || {})[key];
+      if (!abi) return all;
+      if (!own.has(key)) own.set(key, new Map([...all, ...knownFunctions({ abi })]));
+      return own.get(key);
+    };
+  }
+  /** A call read from its calldata: {function, signature, args, returns}; null where no function is known for it. */
+  function decodeCall(known, input, output) {
+    const entry = known.get(input.slice(0, 10).toLowerCase());
+    if (!entry || input.length < 10) return null;
+    const at = entry.signature.indexOf('('), types = splitTypes(entry.signature.slice(at + 1, -1));
+    const out = { function: entry.signature.slice(0, at), signature: entry.signature, args: null };
+    const named = (list, values) => list.map((x, i) => ({ name: x.name, type: x.type, value: checksummed(values[i], x.type) }));
+    try {
+      out.args = named(types.map((type, i) => ({ name: (entry.names || [])[i] || '', type })), decodeAbi(types, fromHex(input).slice(4)));
+    } catch (error) { return out; }
+    if (output && output.length > 2 && (entry.outputs || []).length) {
+      try { out.returns = named(entry.outputs, decodeAbi(entry.outputs.map((o) => o.type), output)); } catch (error) { /* not what the ABI tells: left as bytes */ }
+    }
+    return out;
+  }
+  const topicOf = (signature) => toHex(keccak256(signature));
+  /** The events of ABI entries by their first topic. */
+  function knownEvents(abi) {
+    const events = new Map();
+    for (const entry of abi || []) {
+      if (entry.type !== 'event' || entry.anonymous) continue;
+      const topic = topicOf(`${entry.name}(${typesOf(entry.inputs).join(',')})`);
+      events.set(topic, (events.get(topic) || []).concat([entry]));
+    }
+    return events;
+  }
+  /** A log read by the event its first topic names: {event, signature, args}; null where none fits. */
+  function decodeLog(events, log) {
+    for (const entry of events.get((log.topics[0] || '').toLowerCase()) || []) {
+      const indexed = entry.inputs.filter((i) => i.indexed), plain = entry.inputs.filter((i) => !i.indexed);
+      if (indexed.length !== log.topics.length - 1) continue; // the same event with other arguments indexed: of another contract
       try {
-        const values = decodeAbi(types, fromHex(input).slice(4));
-        return { function: name, signature: entry.signature, args: types.map((type, i) => ({ name: entry.names[i] || '', type, value: checksummed(values[i], type) })) };
-      } catch (error) { return { function: name, signature: entry.signature, args: null }; }
-    };
-    const frame = (from, to, input, value) => {
-      const out = { type: 'CALL', from, to, value: '0x' + BigInt(value || 0).toString(16), gas: '0x0', gasUsed: '0x0', input, output: '0x', simulated: false, calls: [] };
-      const decoded = decode(input);
-      if (!decoded) return out;
-      out.decoded = decoded;
-      const kinds = (decoded.args || []).map((a) => a.type).sort().join();
-      if (kinds === 'address,bytes' || kinds === 'address,bytes,uint256') { // a call that hands calldata on to another contract
-        const inner = decoded.args.find((a) => a.type === 'bytes').value, amount = decoded.args.find((a) => a.type === 'uint256');
-        if (inner.length >= 10 && (inner.length - 10) % 64 === 0) out.carries = [frame(to, decoded.args.find((a) => a.type === 'address').value, inner, amount ? amount.value : 0)];
-      }
-      return out;
-    };
-    const agent = o.dao.agent.toLowerCase(), chains = { 1: { name: 'Ethereum', explorer: 'https://etherscan.io' } };
+        const values = new Map(), read = decodeAbi(typesOf(plain), log.data);
+        plain.forEach((input, i) => values.set(input, read[i]));
+        indexed.forEach((input, i) => {
+          const type = typesOf([input])[0];
+          values.set(input, /^(string|bytes)$|\]$|^\(/.test(type) ? log.topics[i + 1] : decodeAbi([type], log.topics[i + 1])[0]); // a dynamic value is indexed by its hash
+        });
+        return { event: entry.name, signature: `${entry.name}(${typesOf(entry.inputs).join(',')})`, args: entry.inputs.map((input) => {
+          const type = typesOf([input])[0];
+          return Object.assign({ name: input.name || '', type, value: checksummed(values.get(input), type) }, input.indexed ? { indexed: true } : {});
+        }) };
+      } catch (error) { /* another event with this topic */ }
+    }
+    return null;
+  }
+  /** A call as its calldata tells it, not simulated, with the call it hands on to another contract under it. */
+  function scriptFrame(read, chain, from, to, input, value) {
+    const out = { type: 'CALL', from, to, value: '0x' + BigInt(value || 0).toString(16), gas: '0x0', gasUsed: '0x0', input, output: '0x', simulated: false, calls: [] };
+    const decoded = decodeCall(read(chain, to), input);
+    if (!decoded) return out;
+    out.decoded = decoded;
+    const kinds = (decoded.args || []).map((a) => a.type).sort().join();
+    if (kinds === 'address,bytes' || kinds === 'address,bytes,uint256') { // a call that hands calldata on to another contract
+      const inner = decoded.args.find((a) => a.type === 'bytes').value, amount = decoded.args.find((a) => a.type === 'uint256');
+      if (inner.length >= 10 && (inner.length - 10) % 64 === 0) out.carries = [scriptFrame(read, chain, to, decoded.args.find((a) => a.type === 'address').value, inner, amount ? amount.value : 0)];
+    }
+    return out;
+  }
+  /** The document of a vote from its script alone, with no node and no simulation: what the Script view shows.
+   *  `options`: dao {name, agent, voting}; what names functions (`knownFunctions`); routes ({broadcaster: chain id})
+   *  for broadcasters that serve one chain; vote_id, description, metadata, labels as they are known. */
+  function fromScript(script, options) {
+    const o = options || {}, read = reader(o);
+    const agent = o.dao.agent.toLowerCase(), chains = { 1: chainOf(1) };
     const actions = parseScript(script).map((call) => {
       let to = call.to, data = call.data, value = '0';
       if (call.to.toLowerCase() === agent && call.data.slice(0, 10) === selectorOf(EXECUTE)) {
         const [target, amount, inner] = decodeAbi(['address', 'uint256', 'bytes'], fromHex(call.data).slice(4));
         to = toChecksum(target); value = amount; data = inner;
       }
-      const action = { to, value, data, trace: frame(o.dao.agent, to, data, value) };
+      const action = { to, value, data, trace: scriptFrame(read, '1', o.dao.agent, to, data, value) };
       const args = (action.trace.decoded || {}).args || [];
-      const messages = args.find((a) => a.type === '(address,bytes)[]');
+      const messages = args.find((a) => a.type === MESSAGES);
       if (messages) {
         const named = args.find((a) => a.name.replace(/^_+|_+$/g, '') === 'chain_id' && a.type.startsWith('uint'));
         const chain = named ? Number(named.value) : (o.routes || {})[to.toLowerCase()] || null;
-        if (chain) chains[chain] = (o.chains || {})[chain] || { name: 'chain ' + chain, explorer: '' };
-        action.broadcast = { chain, agent: '', calls: messages.value.map(([target, inner]) => frame('', target, inner, 0)) };
+        if (chain) chains[chain] = chainOf(chain);
+        action.broadcast = { chain, agent: '', calls: messages.value.map(([target, inner]) => scriptFrame(read, String(chain || ''), '', target, inner, 0)) };
       }
       return action;
     });
@@ -240,8 +321,188 @@
       schema: 2, dao: o.dao, description: o.description || '', vote_id: created ? o.vote_id : null, state: o.state || null, created: null, executed: o.executed || null,
       script: toHex(bytes), script_hash: toHex(keccak256(bytes)),
       new_vote: { to: o.dao.voting, metadata: o.metadata || '', data: toHex(newVoteCalldata(bytes, o.metadata || '')) },
-      gasUsed: null, simulation: null, chains: Object.assign(chains, o.chains || {}), labels: o.labels || {}, actions, unmatched: [],
+      gasUsed: null, simulation: null, chains, labels: o.labels || {}, actions, unmatched: [],
     });
+  }
+
+  // ------------------------------------------------------------------ a vote as facts (schema 3)
+
+  const lower = (address) => address.toLowerCase();
+  /** The call a vote makes inside a traced execution: from the agent to the target, with this calldata. */
+  function findCall(frame, from, to, input, used) {
+    if (!used.has(frame) && frame.to && lower(frame.to) === lower(to) && lower(frame.from) === lower(from) && (frame.input || '0x').toLowerCase() === input.toLowerCase()) {
+      used.add(frame);
+      return frame;
+    }
+    for (const child of frame.calls || []) {
+      const found = findCall(child, from, to, input, used);
+      if (found) return found;
+    }
+    return null;
+  }
+  /** The view of a vote from its facts: the call that creates it (`new_vote`), read with what the document defines
+   *  (`names`, `functions`, `routes`) and with what the reader found itself: `found` ({abi, contracts, labels,
+   *  signatures}, see `lookup`). `debug`, the vote as its author wrote it, is kept as it is. Events and storage are
+   *  there only where the vote was run: `ran` (see `run`). */
+  function fromFacts(facts, found, ran) {
+    const f = found || {};
+    const dao = typeof facts.dao === 'string' ? (DAOS[facts.dao] && Object.assign({ name: facts.dao }, DAOS[facts.dao])) : facts.dao;
+    if (!dao || !dao.agent || !dao.voting) throw new Error('A vote of a DAO this page does not know: ' + JSON.stringify(facts.dao));
+    const data = fromHex(facts.new_vote.data);
+    if (toHex(data.slice(0, 4)) !== selectorOf(NEW_VOTE)) throw new Error('new_vote.data is not a call of ' + NEW_VOTE);
+    const [script, metadata] = decodeAbi(['bytes', 'string', 'bool', 'bool'], data.slice(4));
+    const labels = {};
+    const name = (chain, address, entry) => { const of = labels[chain] = labels[chain] || {}; (of[lower(address)] = of[lower(address)] || []).push(entry); };
+    if (DAOS[dao.name]) for (const part of ['agent', 'voting']) name('1', dao[part], { name: `${part[0].toUpperCase()}${part.slice(1)} (${dao.name})`, source: 'label' });
+    for (const [chain, names] of Object.entries(f.labels || {})) for (const [address, list] of Object.entries(names)) list.forEach((entry) => name(chain, address, entry));
+    for (const [chain, names] of Object.entries(facts.names || {})) for (const [address, text] of Object.entries(names)) name(chain, address, { name: text, source: 'document' });
+    const options = { dao, vote_id: facts.vote_id, state: facts.state, executed: facts.executed, description: facts.description, metadata,
+      functions: facts.functions, abi: f.abi, contracts: f.contracts, signatures: f.signatures, routes: facts.routes, labels };
+    const view = Object.assign(fromScript(script, options), {
+      created: facts.created || null, new_vote: { to: facts.new_vote.to, metadata, data: facts.new_vote.data }, debug: facts.debug || '', facts });
+    const events = knownEvents(f.abi);
+    const logs = (list) => list.map((log) => { const decoded = decodeLog(events, log); return decoded ? Object.assign({}, log, { decoded }) : log; });
+    if (ran) {
+      const of = reader(options), used = new Set();
+      let place = 0; // a node numbers a log by the calls its frame made before it: here, by its place in the whole execution
+      const read = (frame) => {
+        const mine = (frame.logs || []).slice().sort((x, y) => num(x.position) - num(y.position)), calls = [], emitted = [];
+        const emit = (until) => { while (mine.length && num(mine[0].position) <= until) emitted.push(Object.assign({}, mine.shift(), { position: '0x' + (place++).toString(16) })); };
+        (frame.calls || []).forEach((child, i) => { emit(i); calls.push(read(child)); });
+        emit(Infinity);
+        return Object.assign({}, frame, { input: frame.input || '0x', output: frame.output || '0x', decoded: decodeCall(of('1', frame.to), frame.input || '0x', frame.output) || undefined, logs: logs(emitted), calls });
+      };
+      for (const action of view.actions) {
+        const made = findCall(ran.top, dao.agent, action.to, action.data, used);
+        if (made) action.trace = Object.assign(read(made), { carries: action.trace.carries });
+      }
+      Object.assign(view, { simulation: { chain: 1, block: ran.block, timestamp: ran.timestamp }, gasUsed: ran.top.gasUsed, slots: ran.slots,
+        ran: { tx: ran.tx || null, error: ran.top.error ? ran.top.revertReason || ran.top.error : '' } });
+    }
+    return view;
+  }
+  // ---- what the reader finds itself: names and ABIs. Only chain ids and addresses are sent.
+
+  const DEPLOYMENTS = 'https://raw.githubusercontent.com/curvefi/docs/main/static/deployments.json';
+  const SOURCIFY = 'https://sourcify.dev/server/v2/contract';
+  const SIGNATURES = 'https://api.openchain.xyz/signature-database/v1/lookup';
+  const UNNAMED = ['', 'Vyper_contract']; // what a verified source with no name is called
+  const asked = new Map(); // url -> the JSON it gave, or null: asked once while the page lives
+  const ask = (url) => {
+    if (!asked.has(url)) asked.set(url, fetch(url).then((r) => (r.ok ? r.json() : null)).catch(() => null));
+    return asked.get(url);
+  };
+  /** chain id -> address -> name, from the deployments list of the Curve documentation. */
+  async function curveNames() {
+    const out = {};
+    const walk = (node, path, into) => {
+      if (node && typeof node === 'object') for (const [key, value] of Object.entries(node)) walk(value, path.concat([key]), into);
+      else if (typeof node === 'string' && /^0x[0-9a-fA-F]{40}$/.test(node) && !into[lower(node)]) into[lower(node)] = path.join('/');
+    };
+    for (const [chain, groups] of Object.entries((await ask(DEPLOYMENTS)) || {})) {
+      if (DOCS_CHAINS[chain] && groups && typeof groups === 'object') walk(groups, [], out[DOCS_CHAINS[chain]] = out[DOCS_CHAINS[chain]] || {});
+    }
+    return out;
+  }
+  /** {name, abi} of a contract with a verified source, the ABI of what a proxy runs included. */
+  async function verified(chain, address) {
+    const of = (a) => ask(`${SOURCIFY}/${chain}/${a}?fields=abi,compilation,proxyResolution`);
+    const body = (await of(address)) || {};
+    const inside = await Promise.all((((body.proxyResolution || {}).implementations) || []).filter((i) => i.address).map((i) => of(i.address)));
+    return { name: (body.compilation || {}).name || '', abi: (body.abi || []).concat(...inside.map((i) => (i || {}).abi || [])) };
+  }
+  /** What the reader finds for a view: {abi, contracts, labels, signatures, asked}. ABIs and names of the contracts that are
+   *  called or emit (Sourcify), names of every address shown (Curve docs), and the signatures of the functions no
+   *  ABI names (the signature database). `asked` counts the contracts: a view read again may show more of them. */
+  async function lookup(view) {
+    const targets = new Map(), shown = new Map();
+    const note = (map, chain, address) => { if (chain && /^0x[0-9a-fA-F]{40}$/.test(address || '')) map.set(chain + ':' + lower(address), [String(chain), lower(address)]); };
+    const values = (chain, value) => { if (Array.isArray(value)) value.forEach((v) => values(chain, v)); else if (typeof value === 'string') note(shown, chain, value); };
+    const selectors = new Set();
+    const visit = (frame, chain) => {
+      note(targets, chain, frame.to); note(shown, chain, frame.from);
+      if ((frame.input || '').length >= 10) selectors.add(frame.input.slice(0, 10).toLowerCase());
+      for (const arg of ((frame.decoded || {}).args || []).concat((frame.decoded || {}).returns || [])) values(chain, arg.value);
+      for (const log of frame.logs || []) { note(targets, chain, log.address); for (const arg of (log.decoded || {}).args || []) values(chain, arg.value); }
+      for (const child of (frame.calls || []).concat(frame.carries || [])) visit(child, chain);
+    };
+    for (const action of view.actions) {
+      visit(action.trace, '1');
+      if (action.broadcast) action.broadcast.calls.forEach((call) => visit(call, String(action.broadcast.chain || '')));
+    }
+    for (const slot of view.slots || []) note(targets, '1', slot.address);
+    const [curve, contracts] = await Promise.all([curveNames(), Promise.all(Array.from(targets.values()).map(([chain, address]) => verified(chain, address)))]);
+    const labels = {}, abi = [], own = {};
+    const name = (chain, address, entry) => { const of = labels[chain] = labels[chain] || {}; (of[address] = of[address] || []).push(entry); };
+    for (const [chain, address] of new Map([...targets, ...shown]).values()) if ((curve[chain] || {})[address]) name(chain, address, { name: curve[chain][address], source: 'curve' });
+    Array.from(targets.values()).forEach(([chain, address], i) => {
+      abi.push(...contracts[i].abi);
+      if (contracts[i].abi.length) own[chain + ':' + address] = contracts[i].abi;
+      if (!UNNAMED.includes(contracts[i].name)) name(chain, address, { name: contracts[i].name, source: 'sourcify' });
+    });
+    const known = knownFunctions({ functions: (view.facts || {}).functions, abi });
+    const unknown = Array.from(selectors).filter((s) => !known.has(s)).sort();
+    const answer = unknown.length ? await ask(`${SIGNATURES}?filter=true&function=${unknown.join(',')}`) : null;
+    const signatures = {};
+    for (const [selector, list] of Object.entries(((answer || {}).result || {}).function || {})) if (list && list[0]) signatures[selector] = list[0].name;
+    return { abi, contracts: own, labels, signatures, asked: targets.size };
+  }
+
+  // ---- a simulation on a node the reader names
+
+  async function rpc(url, method, params) {
+    const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+    const body = await response.json();
+    if (body.error) throw new Error(`${method}: ${body.error.message || JSON.stringify(body.error)}`);
+    return body.result;
+  }
+  /** What a vote does on Ethereum, asked of a node that traces calls: {block, timestamp, top, slots}; `top` is the
+   *  frame of the whole execution as callTracer gives it, `slots` what ends with another value. A vote that was
+   *  executed: its own transaction. Any other: its script, run from the voting contract after the voting time, on the
+   *  latest block. Other chains are not run. */
+  async function run(view, url) {
+    const tracers = [{ tracer: 'callTracer', tracerConfig: { withLog: true } }, { tracer: 'prestateTracer', tracerConfig: { diffMode: true } }];
+    const hex = (n) => '0x' + n.toString(16);
+    if (view.executed && view.executed.tx) {
+      const [top, diff] = await Promise.all(tracers.map((tracer) => rpc(url, 'debug_traceTransaction', [view.executed.tx, tracer])));
+      return { tx: view.executed.tx, block: view.executed.block, timestamp: view.executed.timestamp || 0, top, slots: written(diff) };
+    } else {
+      const header = await rpc(url, 'eth_getBlockByNumber', ['latest', false]);
+      const block = num(header.number), timestamp = num(header.timestamp);
+      const period = num(await rpc(url, 'eth_call', [{ to: view.dao.voting, data: selectorOf('voteTime()') }, header.number])); // after the voting time, as the library simulates a vote
+      const config = { stateOverrides: { [view.dao.voting]: { code: RUNNER } }, blockOverrides: { time: hex(timestamp + period), number: hex(block + Math.floor(period / 12)) } };
+      const [top, diff] = await Promise.all(tracers.map((tracer) => rpc(url, 'debug_traceCall', [{ from: view.dao.agent, to: view.dao.voting, data: view.script }, header.number, Object.assign({}, config, tracer)])));
+      return { block, timestamp, top, slots: written(diff) };
+    }
+  }
+  /** The slots that end with another value, from what prestateTracer tells of a run (diffMode). */
+  function written(diff) {
+    const slots = [], word = (value) => '0x' + big(value).toString(16).padStart(64, '0');
+    for (const address of new Set(Object.keys(diff.pre || {}).concat(Object.keys(diff.post || {})))) {
+      const before = ((diff.pre || {})[address] || {}).storage || {}, after = ((diff.post || {})[address] || {}).storage || {};
+      for (const slot of new Set(Object.keys(before).concat(Object.keys(after)))) {
+        if (big(before[slot]) !== big(after[slot])) slots.push({ address: toChecksum(address), slot: word(slot), before: word(before[slot]), after: word(after[slot]) });
+      }
+    }
+    return slots;
+  }
+
+  // ---- the simulator of Tenderly, in the reader's own account
+
+  const TENDERLY = 'https://dashboard.tenderly.co';
+  const TENDERLY_MAX = 16000; // its server refuses a longer address (measured 2026-12-22: 16 392 characters pass, 16 400 do not)
+  /** Addresses that open Tenderly with the vote filled in: [{label, url}]. A vote that was executed: its transaction.
+   *  Any other: its script as one call, run from the voting contract by RUNNER put in place of its code; where that
+   *  makes too long an address, each action as the call of the voting contract that makes it, one apart from another.
+   *  The form of the address is the one the dashboard reads; it is not a published interface. */
+  function tenderly(view) {
+    if (view.executed && view.executed.tx) return [{ label: 'the transaction', url: `${TENDERLY}/tx/mainnet/${view.executed.tx}` }];
+    const link = (params) => `${TENDERLY}/simulator/new?${new URLSearchParams(Object.assign({ network: '1' }, params))}`;
+    const voting = view.dao.voting.toLowerCase();
+    const whole = link({ from: view.dao.agent, contractAddress: voting, rawFunctionInput: view.script, stateOverrides: JSON.stringify({ [voting]: { code: RUNNER } }) });
+    if (whole.length <= TENDERLY_MAX) return [{ label: 'the whole vote', url: whole }];
+    return parseScript(view.script).map((call, i) => ({ label: `action ${i + 1}`, url: link({ from: voting, contractAddress: call.to, rawFunctionInput: call.data }) }))
+      .filter((one) => one.url.length <= TENDERLY_MAX);
   }
 
   // ------------------------------------------------------------------ the document
@@ -274,7 +535,8 @@
     if (doc && typeof doc.text === 'string' && !doc.actions) {
       throw new Error('This is only the vote description. Open the trace JSON or use the CID printed by vote-trace --pin vote.json.');
     }
-    if (!doc || !Array.isArray(doc.actions) || !doc.dao) throw new Error('Expected a vote trace with dao and actions.');
+    if (doc && doc.schema === 3 && doc.new_vote) return Object.assign(doc, fromFacts(Object.assign({}, doc)));
+    if (!doc || !Array.isArray(doc.actions) || !doc.dao) throw new Error('Expected a vote: its facts, with dao and new_vote, or its trace, with dao and actions.');
     if (doc._norm) return doc;
     if (![1, 2].includes(doc.schema)) throw new Error('unknown trace schema: ' + doc.schema);
     doc.actions = (doc.actions || []).map((a) => Object.assign(a, {
@@ -332,6 +594,7 @@
       out.logs += (frame.logs || []).length;
       out.writes += (frame.storage || []).length;
     });
+    out.writes += (doc.slots || []).length;
     for (const action of doc.actions) {
       out.reverts += [action.trace].concat(action.broadcast ? action.broadcast.calls : []).filter((f) => f.error).length;
     }
@@ -413,6 +676,11 @@
       }
       for (const log of frame.logs || []) group(log.address).logs.push(log);
     });
+    for (const write of doc.slots || []) { // of a vote read from its facts: what its storage ends with, not which call wrote it
+      const key = '1:' + lower(write.address);
+      if (!groups.has(key)) groups.set(key, { chain: '1', address: write.address, slots: new Map(), logs: [] });
+      groups.get(key).slots.set(write.slot, write);
+    }
     return Array.from(groups.values()).map((g) => ({
       chain: g.chain, address: g.address, logs: g.logs, storage: Array.from(g.slots.values()).filter((s) => s.before !== s.after),
     })).filter((g) => g.storage.length || g.logs.length);
@@ -479,39 +747,6 @@
     return summary;
   }
 
-  function debugIssue(doc, result) {
-    const sim = doc.simulation;
-    if (sim?.chain !== 1 || !Number.isSafeInteger(sim.block) || !Number.isSafeInteger(sim.timestamp)) {
-      return 'Debug needs a recorded Ethereum fork block and timestamp.';
-    }
-    if (!result.ok) return 'Cannot replay: the script and the displayed actions do not match.';
-    return '';
-  }
-
-  function debugScript(doc, template) {
-    const issue = debugIssue(doc, verify(doc));
-    if (issue) throw new Error(issue);
-    const actions = doc.actions.map(({ to, value, data, trace }) => {
-      const logs = [];
-      walk(trace, (frame) => logs.push(...(frame.logs || [])), '1');
-      logs.sort((a, b) => num(a.position) - num(b.position));
-      const call = [trace, ...(trace.carries || [])].map((f) => f.decoded.signature).join(' -> ');
-      const events = logs.map((log) => [log.address.toLowerCase(), log.topics.map((t) => '0x' + big(t).toString(16)), log.data.toLowerCase()]);
-      return { call, to: String(to), value: String(value ?? 0), data: String(data), events };
-    });
-    const slots = changes(doc).filter((g) => g.chain === '1').flatMap((g) => g.storage.map((w) => ({
-      address: String(g.address), name: String(w.var || 'slot'), slot: String(w.slot), before: String(w.before), after: String(w.after),
-    })));
-    // Only strings, integers and containers with fixed keys. No document text becomes Python code.
-    const plan = {
-      block: doc.simulation.block, timestamp: doc.simulation.timestamp,
-      advance_vote_time: Number(Boolean(doc.gasUsed && (doc.vote_id == null || doc.state?.open))),
-      agent: String(doc.dao.agent), voting: String(doc.dao.voting),
-      hash: toHex(keccak256(fromHex(doc.script))), actions, slots,
-    };
-    return template.replace('PLAN = {}', () => 'PLAN = ' + JSON.stringify(plan, null, 4));
-  }
-
   // ------------------------------------------------------------------ text
 
   const group3 = (digits) => (digits.length > 4 ? digits.replace(/\B(?=(\d{3})+(?!\d))/g, '\u2009') : digits);
@@ -568,8 +803,8 @@
 
   // ------------------------------------------------------------------ the page
 
-  const SOURCES = ['label', 'curve', 'curve-api', 'token', 'sourcify', 'etherscan', 'blockscout'];
-  const SOURCE_NAMES = { label: 'given in the script', curve: 'Curve docs (GitHub)', 'curve-api': 'Curve API', token: 'symbol on chain', sourcify: 'Sourcify', etherscan: 'Etherscan', blockscout: 'Blockscout' };
+  const SOURCES = ['label', 'curve', 'curve-api', 'token', 'sourcify', 'etherscan', 'blockscout', 'document'];
+  const SOURCE_NAMES = { label: 'given in the script', curve: 'Curve docs (GitHub)', 'curve-api': 'Curve API', token: 'symbol on chain', sourcify: 'Sourcify', etherscan: 'Etherscan', blockscout: 'Blockscout', document: 'given in the document, not checked' };
   const READ_BY = { name: 'by its name', curve: 'Curve docs (GitHub)' }; // where the reading of a value comes from
   const BADGE = { CALL: 'call', DELEGATECALL: 'd·call', STATICCALL: 's·call', CREATE: 'create', CREATE2: 'create' };
   const MESSAGES = '(address,bytes)[]';
@@ -839,33 +1074,28 @@
       return out;
     }
 
-    /** The replay script of a vote: a button, and the panel it opens, where the script is read before it is
-     *  downloaded or copied. The code comes first, the data the page put into it (PLAN) after it. */
+    /** The vote as its author wrote it (`debug`): its calls in turn and what must hold between them. A button, and
+     *  the panel it opens. The page shows the script and runs nothing; the rows above are read from the calldata,
+     *  not from the script. */
     function debugPanel(doc, result) {
-      const issue = debugIssue(doc, result);
+      const issue = !doc.debug ? 'This vote carries no script: it was not written as one.' : result.ok ? '' : 'The rows do not match the script of the vote: nothing more is shown of it.';
       const panel = h('div', { class: 'code', hidden: true });
       const button = h('button', {
         type: 'button', class: 'copy', disabled: Boolean(issue), 'aria-expanded': 'false',
-        title: issue || 'Read the replay script here: an Ethereum fork, the actions, and checks of storage and events. Then download it and run it with uv and RPC_URL.',
+        title: issue || 'The vote as its author wrote it: the calls it makes in turn, and the checks between them.',
         onclick: () => {
           if (!panel._built) {
             panel._built = true;
-            const script = debugScript(doc, options.debugTemplate);
-            const download = h('button', { type: 'button', class: 'copy', onclick: () => {
-              const url = URL.createObjectURL(new Blob([script], { type: 'text/plain' }));
-              h('a', { href: url, download: 'vote-debug.py' }).click();
-              setTimeout(() => URL.revokeObjectURL(url), 1000);
-            } }, 'download');
             panel.append(
-              h('p', { class: 'muted' }, h('b', {}, 'vote-debug.py'), ` · ${count(script.split('\n').length, 'line')} · replays the actions of Ethereum on a local fork and checks the storage and the events against this trace; it sends nothing · `,
-                download, ' · ', copyButton('copy', script)),
-              h('p', { class: 'muted' }, 'run it: ', h('code', {}, 'RPC_URL=<an archive node of Ethereum> uv run --script vote-debug.py')),
-              h('pre', { tabindex: 0, 'aria-label': 'vote-debug.py' }, python(script)));
+              h('p', { class: 'muted' }, h('b', {}, 'The vote as it was written'), ' · a call that changes state is an action of the vote, every ', h('code', {}, 'assert'), ' a check its author ran · ', copyButton('copy', doc.debug)),
+              h('pre', { tabindex: 0, 'aria-label': 'The script of the vote' }, python(doc.debug.trim())),
+              h('p', { class: 'muted' }, 'This page runs none of it, and reads the rows from the calldata alone. To run the checks yourself and hold the calls of the script against the vote: ',
+                h('code', {}, 'vote-trace <key or file> --check')));
           }
           panel.hidden = !panel.hidden;
           button.setAttribute('aria-expanded', String(!panel.hidden));
         },
-      }, 'Debug .py');
+      }, 'Script .py');
       return { button, panel };
     }
 
@@ -893,14 +1123,26 @@
       const copy = copyButton('Copy JSON', () => JSON.stringify({ trace_cid: entry.source?.key, ...voteSummary(doc, result) }));
       copy.title = 'Copy a summary of the actions and their effects. Use the original trace for replay.';
       const hash = doc.script_hash || toHex(keccak256(fromHex(doc.script)));
-      const sim = doc.simulation && doc.simulation.block ? `simulated on block ${group3(String(doc.simulation.block))} of Ethereum` : hd.calls > hd.actions ? 'simulated' : 'not simulated: read from the script alone';
-      const debug = options.debugTemplate ? debugPanel(doc, result) : null;
+      const on = (block) => `block ${group3(String(block))} of Ethereum`;
+      const sim = doc.ran ? `run here on ${on(doc.simulation.block)}`
+        : doc.simulation && doc.simulation.block ? `simulated on ${on(doc.simulation.block)}`
+          : hd.calls > hd.actions ? 'simulated' : 'not simulated: read from the script alone';
+      const debug = debugPanel(doc, result);
       lines.push(h('p', {},
-        tok(result.ok ? 'chip ok' : 'chip bad', result.ok ? '✓ rows match the script' : '✗ rows do not match the script', { kind: 'checks', result }),
+        entry.looking ? h('span', { class: 'chip' }, 'reading the calls: asking Curve docs and Sourcify…')
+          : tok(result.ok ? 'chip ok' : 'chip bad', result.ok ? '✓ rows match the script' : '✗ rows do not match the script', { kind: 'checks', result }),
         h('span', { class: 'muted' }, ' script '), tok('hex', hash.slice(0, 10) + '…' + hash.slice(-6), { kind: 'hex', value: doc.script, type: 'bytes', name: 'script of the vote, keccak ' + hash }),
         h('span', { class: 'muted' }, ` · ${sim} · `), copy,
-        debug ? [' · ', debug.button] : ''));
-      if (debug) lines.push(debug.panel);
+        ' · ', debug.button));
+      lines.push(debug.panel);
+      if (doc.ran) {
+        lines.push(h('p', {},
+          doc.ran.error ? [h('span', { class: 'chip bad' }, '✗ the execution reverts: ' + doc.ran.error), ' '] : '',
+          h('span', { class: 'muted' }, (doc.ran.tx ? 'the transaction that executed the vote, traced by the node' : 'the script, run from the voting contract after the voting time') + ' · Ethereum alone: the calls on other chains are read from the script')));
+      } else if (doc.facts) lines.push(runBox(entry));
+      const links = doc.executed ? [] : tenderly(doc); // an executed vote has the link beside its transaction
+      if (links.length) lines.push(h('p', { class: 'muted' }, 'Tenderly, in your own account: ', links.map((one, i) => [i ? ' · ' : '', h('a', { href: one.url, target: '_blank', rel: 'noopener', title: 'Opens the simulator of Tenderly with this call filled in. The address carries the calldata to Tenderly.' }, one.label + ' ↗')]),
+        links.length < doc.actions.length && links[0].label !== 'the whole vote' ? ' · the other actions are too long for an address' : ''));
       const noted = new Map(), unread = new Set(); // how each other chain was simulated, and which were only read from the script
       for (const { broadcast } of doc.actions) {
         if (!broadcast) continue;
@@ -917,6 +1159,44 @@
       if (state === 'passed') lines.push(sendBox(entry, 'Execute the vote', { to: doc.dao.voting, data: selectorOf('executeVote(uint256)') + BigInt(doc.vote_id).toString(16).padStart(64, '0') },
         ['executeVote(', String(doc.vote_id), ') on ', who(ctx, doc.dao.voting), ': the vote passed, anyone can execute it'], result.ok));
       return h('div', { class: 'about' }, lines);
+    }
+
+    /** A vote opened from its facts is read again with what the page finds itself, and with a run made here. */
+    async function read(entry) {
+      const facts = entry.doc.facts;
+      entry.looking = true;
+      try {
+        for (let asked = -1, i = 0; i < 3; i++) { // what a call hands on is known once the call is read: asked again
+          const found = await lookup(entry.doc);
+          entry.doc = fromFacts(facts, found, entry.ran);
+          if (found.asked === asked) break;
+          asked = found.asked;
+        }
+        entry.head = head(entry.doc);
+      } finally { // whatever the lookups gave, the rows tell how they stand
+        entry.looking = false;
+        const el = nodes.find((n) => n._entry === entry);
+        if (el) redraw(el);
+      }
+    }
+    /** A node the reader names runs the vote: the calls, the events and the storage come from it, not from the document. */
+    function runBox(entry) {
+      const out = h('span', { class: 'sent muted' });
+      const say = (text, cls) => { out.className = 'sent ' + (cls || 'muted'); out.textContent = text; };
+      const field = h('input', { type: 'password', class: 'rpc', placeholder: 'RPC URL of an Ethereum node', 'aria-label': 'RPC URL of an Ethereum node that traces calls', autocomplete: 'off', spellcheck: 'false' });
+      try { field.value = localStorage.getItem('vote-trace-rpc') || ''; } catch (e) { /* no storage here */ }
+      const button = h('button', { type: 'button', class: 'plain', title: 'Simulate the vote on the node: every call it makes on Ethereum, the events and the storage.', onclick: async () => {
+        const url = field.value.trim();
+        if (!/^https?:\/\//.test(url)) return say('Give the RPC URL of a node first.', 'err');
+        try { localStorage.setItem('vote-trace-rpc', url); } catch (e) { /* no storage here */ }
+        button.disabled = true;
+        say('running on the node…');
+        try {
+          entry.ran = await run(entry.doc, url);
+          await read(entry);
+        } catch (error) { button.disabled = false; say('The node did not run it: ' + error.message, 'err'); }
+      } }, 'Run');
+      return h('p', { class: 'send' }, button, field, h('span', { class: 'muted' }, 'a node with debug_traceCall (dRPC, your own, a paid plan elsewhere); the URL is kept in this browser alone'), out);
     }
 
     /** The call that creates or executes a vote: its calldata to copy, and a wallet to send it where the page has one. */
@@ -993,6 +1273,7 @@
           }
           waiting.remove();
         }
+        if (entry.doc.facts) read(entry); // told before the rows are drawn: they say that the page still asks
         el.append(...voteRows(entry).flat(Infinity).filter(Boolean));
         mark(el);
       };
@@ -1214,7 +1495,7 @@
     return { entries, nodes, add, openKey, openText };
   }
 
-  const api = { keccak256, selectorOf, decodeAbi, splitTypes, buildScript, newVoteCalldata, toHex, fromHex, toChecksum, parseScript, fromScript, norm, head, status, verify, changes, voteSummary, debugScript, compact, readings, isKey, parseKey, keyDigest, fromKey, mount };
+  const api = { keccak256, selectorOf, decodeAbi, splitTypes, buildScript, newVoteCalldata, toHex, fromHex, toChecksum, parseScript, fromScript, norm, head, status, verify, changes, voteSummary, fromFacts, lookup, run, tenderly, RUNNER, DAOS, CHAINS, DOCS_CHAINS, compact, readings, isKey, parseKey, keyDigest, fromKey, mount };
   root.VoteTrace = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

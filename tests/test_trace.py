@@ -8,14 +8,16 @@ import pytest
 from eth_abi import encode
 from eth_utils import keccak
 
-from voting.config import OWNERSHIP
-from vote_trace import readings, share, store
+from voting.config import OWNERSHIP, PARAMETER
+from vote_trace import names, readings, share, store
+from vote_trace.names import CHAIN_IDS
 from vote_trace.viewer import text
 from vote_trace.viewer.preview import head, render, site, status
-from vote_trace.document import Decoder, _carries, _frame, _hashed, _key_types, _layout, _mapping, verify, evm_script, new_vote_calldata, parse_actions, parse_script
+from vote_trace.document import CHAINS, facts, Decoder, _carries, _frame, _hashed, _key_types, _layout, _mapping, verify, evm_script, new_vote_calldata, parse_actions, parse_script
 
 TARGET = "0x0000000000000000000000000000000000001234"
 OTHER = "0x0000000000000000000000000000000000005678"
+NO_SOURCE = {"abi": [], "name": "", "language": "", "layout": {}, "proxy": "", "implementations": []}  # of a contract Sourcify does not know
 SET = {"type": "function", "name": "set_fee", "inputs": [{"name": "_fee", "type": "uint256"}, {"name": "_receiver", "type": "address"}]}
 BROADCAST = {
     "type": "function",
@@ -361,6 +363,7 @@ def test_a_key_names_a_document_and_bytes_it_does_not_name_are_passed_over(monke
 
     monkeypatch.delenv("PINATA_JWT", raising=False)
     monkeypatch.chdir(tmp_path)  # no .env of a project here
+    monkeypatch.setattr(names, "sourcify", lambda chain_id, address: NO_SOURCE)  # no verified source is asked here
     path = tmp_path / "draft.json"
     doc["new_vote"]["metadata"] = "ipfs:described"
     doc["new_vote"]["data"] = "0x" + new_vote_calldata(bytes.fromhex(doc["script"][2:]), "ipfs:described").hex()
@@ -378,7 +381,8 @@ def test_a_key_names_a_document_and_bytes_it_does_not_name_are_passed_over(monke
 
     monkeypatch.setattr(share.requests, "post", lambda url, json, headers, timeout: sent.update(url=url, body=json, headers=headers) or Pinned())
     assert text.main(["--pin", str(path)]) == 0 and capsys.readouterr().out.split() == [key, "https://votes.example/#" + key]
-    assert sent["body"]["pinataContent"] == doc and sent["headers"] == {"Authorization": "Bearer token"} and sent["body"]["pinataOptions"] == {"cidVersion": 1}
+    assert sent["body"]["pinataContent"] == facts(doc, nothing_public), "the facts are what is passed on"
+    assert sent["headers"] == {"Authorization": "Bearer token"} and sent["body"]["pinataOptions"] == {"cidVersion": 1}
     doc["actions"][0]["trace"]["decoded"]["args"][0]["value"] = "6"
     path.write_text(json.dumps(doc))
     assert text.main(["--pin", str(path)]) == 1 and "do not match the script" in capsys.readouterr().err, "what does not check is not passed on"
@@ -544,38 +548,316 @@ def test_vote_summary_keeps_raw_data_when_decoding_is_unreliable():
     assert out["script"] == doc["script"]
 
 
-@node
-def test_debug_download_is_data_and_replays_only_ethereum_actions():
-    import ast
-    from pathlib import Path
+# ---- the facts of a vote: what is passed on, read into a document by whoever opens it
 
-    doc = document()
-    doc["simulation"] = {"chain": 1, "block": 12345, "timestamp": 67890}
-    doc["actions"][0]["trace"]["storage"] = [
-        {"address": TARGET, "slot": "0x01", "var": '"}\nraise Exception()\n#', "before": "0x00", "after": "0x01"}
+
+def hexword(value):
+    return "0x" + word(value).hex()
+
+
+CHECKS = '''setter = at("0x0000000000000000000000000000000000001234")
+
+with vote(OWNERSHIP, "Set the fee everywhere."):
+    setter.set_fee(5, "0x0000000000000000000000000000000000005678")
+    assert setter.fee() == 5'''
+
+
+def checked(**more):
+    """A document of a vote that was written as a script."""
+    return document(debug=CHECKS, **more)
+
+
+def nothing_public(chain_id, address):
+    return set()
+
+
+def test_facts_are_the_call_the_checks_of_its_author_and_what_no_source_tells():
+    doc = checked()
+    told = facts(doc, nothing_public)
+    assert told["schema"] == 3 and told["dao"] == "ownership", "a DAO of Curve is named: a reader knows its contracts"
+    assert told["new_vote"] == {"to": OWNERSHIP.voting, "data": doc["new_vote"]["data"]}
+    assert not {"actions", "script", "labels", "chains"} & set(told), "what the call tells is not written again"
+    assert told["debug"] == CHECKS, "the vote as its author wrote it"
+    assert told["names"] == {"1": {TARGET.lower(): "Fee setter"}}
+    assert told["functions"] == [
+        {"signature": "set_fee(uint256,address)", "names": ["_fee", "_receiver"]},
+        {"signature": "broadcast(uint256,(address,bytes)[])", "names": ["_chain_id", "_messages"]},
     ]
-    template = Path(VIEWER).with_name("debug.py").read_text()
-    source = in_node("return V.debugScript(docs[0], docs[1]);", doc, template)
-    tree = ast.parse(source)
-    plan = next(n for n in tree.body if isinstance(n, ast.Assign) and n.targets[0].id == "PLAN")
-    data = ast.literal_eval(plan.value)
-    assert data["block"] == 12345 and data["advance_vote_time"]
-    assert [a["data"] for a in data["actions"]] == [a["data"] for a in doc["actions"]]
-    assert data["slots"][0]["name"] == doc["actions"][0]["trace"]["storage"][0]["var"]
-    assert not any(isinstance(n, ast.Raise) for n in tree.body)
-    assert source.startswith("# /// script") and "titanoboa==" in source
+    assert "routes" not in told, "the broadcast names its chain"
+    named = facts(doc, lambda chain_id, address: {"0x" + selector("set_fee(uint256,address)").hex()} if address == TARGET else set())
+    assert [f["signature"] for f in named["functions"]] == ["broadcast(uint256,(address,bytes)[])"], "what a verified source names is left to it"
+    assert len(json.dumps(told)) < len(json.dumps(doc)) / 2
 
 
 @node
-def test_debug_download_requires_the_recorded_block_and_matching_script():
-    doc = document()
-    bad = document()
-    bad["simulation"] = {"chain": 1, "block": 123, "timestamp": 456}
-    bad["actions"][0]["data"] = "0x"
+def test_page_reads_the_facts_of_a_vote_back_into_the_rows_of_its_document():
+    doc = checked()
+    told = facts(doc, nothing_public)
     script = """
-      return docs.map(doc => {
-        try { V.debugScript(doc, "PLAN = {}"); } catch (error) { return error.message; }
-      });
+      const view = V.fromFacts(docs[1]), was = V.norm(docs[0]);
+      const rows = (d) => JSON.stringify(d.actions.map((a) => [a.to, a.data, a.trace.decoded.signature, a.trace.decoded.args, (a.broadcast || {}).chain,
+        ((a.broadcast || {}).calls || []).map((c) => [c.to, c.input, c.decoded.args])])).toLowerCase();
+      return [V.verify(view).ok, rows(view) === rows(was), view.script, view.labels['1'], V.changes(view), view.debug, view.chains];
     """
-    missing, mismatch = in_node(script, doc, bad)
-    assert "block" in missing and "script" in mismatch
+    ok, same, read_script, labels, changes, checks, chains = in_node(script, doc, told)
+    assert ok and same and read_script == doc["script"]
+    assert labels[OWNERSHIP.agent.lower()] == [{"name": "Agent (ownership)", "source": "label"}]
+    assert labels[TARGET.lower()] == [{"name": "Fee setter", "source": "document"}], "a name of the document is told as such"
+    assert changes == [], "nothing is told of storage and events until the vote is run"
+    assert checks == CHECKS and chains["100"]["name"] == "Gnosis"
+
+
+@node
+def test_page_knows_the_daos_and_the_chains_the_library_knows():
+    daos, chains, docs_chains = in_node("return [V.DAOS, V.CHAINS, V.DOCS_CHAINS];")
+    assert daos == {name: {"agent": dao.agent, "voting": dao.voting} for name, dao in (("ownership", OWNERSHIP), ("parameter", PARAMETER))}
+    assert chains == {str(chain_id): list(known) for chain_id, known in CHAINS.items()}
+    assert docs_chains == CHAIN_IDS
+
+
+# The code a simulation puts in place of the voting contract. i: where the next call of the script starts.
+RUNNER = """
+    PUSH1 4
+loop:
+    JUMPDEST DUP1 CALLDATASIZE GT ISZERO PUSH1 @done JUMPI
+    DUP1 CALLDATALOAD PUSH1 96 SHR
+    DUP2 PUSH1 20 ADD CALLDATALOAD PUSH1 224 SHR
+    DUP1 DUP4 PUSH1 24 ADD PUSH1 0 CALLDATACOPY
+    PUSH1 0 PUSH1 0 DUP3 PUSH1 0 PUSH1 0 DUP7 GAS CALL
+    ISZERO PUSH1 @fail JUMPI
+    SWAP1 POP ADD PUSH1 24 ADD PUSH1 @loop JUMP
+done:
+    JUMPDEST STOP
+fail:
+    JUMPDEST RETURNDATASIZE PUSH1 0 PUSH1 0 RETURNDATACOPY RETURNDATASIZE PUSH1 0 REVERT
+"""
+OPCODES = {
+    "STOP": 0x00, "ADD": 0x01, "GT": 0x11, "ISZERO": 0x15, "SHR": 0x1C, "CALLDATALOAD": 0x35, "CALLDATASIZE": 0x36,
+    "CALLDATACOPY": 0x37, "RETURNDATASIZE": 0x3D, "RETURNDATACOPY": 0x3E, "POP": 0x50, "JUMP": 0x56, "JUMPI": 0x57,
+    "GAS": 0x5A, "JUMPDEST": 0x5B, "PUSH1": 0x60, "DUP1": 0x80, "DUP2": 0x81, "DUP3": 0x82, "DUP4": 0x83, "DUP7": 0x86,
+    "SWAP1": 0x90, "CALL": 0xF1, "REVERT": 0xFD,
+}  # fmt: skip
+
+
+def assemble(source: str) -> bytes:
+    labels, code = {}, []
+    for token in source.split():
+        if token.endswith(":"):
+            labels[token[:-1]] = len(code)
+        else:
+            code.append(token)
+    return bytes(OPCODES[t] if t in OPCODES else labels[t[1:]] if t.startswith("@") else int(t) for t in code)
+
+
+@node
+def test_runner_of_the_page_is_this_assembly():
+    assert in_node("return V.RUNNER;") == "0x" + assemble(RUNNER).hex()
+
+
+def test_runner_makes_the_calls_of_a_script_in_turn_and_reverts_with_the_reason_of_one_that_fails():
+    import boa
+
+    source = "x: public(uint256)\ncalls: public(uint256)\n\n@external\ndef set(v: uint256):\n    assert v != 0, 'zero'\n    self.calls += 1\n    self.x = v * self.calls\n"
+    target, runner = boa.loads(source), boa.env.generate_address()
+    boa.env.set_code(runner, assemble(RUNNER))
+    call = lambda v: bytes.fromhex(target.address[2:]) + (36).to_bytes(4, "big") + selector("set(uint256)") + encode(["uint256"], [v])
+    boa.env.raw_call(runner, data=bytes.fromhex("00000001") + call(3) + call(4))
+    assert (target.calls(), target.x()) == (2, 8)
+    with pytest.raises(Exception) as failed:
+        boa.env.raw_call(runner, data=bytes.fromhex("00000001") + call(5) + call(0))
+    assert b"zero" in failed.value.args[0] and target.calls() == 2, "the reason of the call that failed, and nothing left of the call before it"
+
+
+@node
+def test_a_run_on_a_node_gives_the_calls_the_events_and_the_storage():
+    told = facts(checked(), nothing_public)
+    action = "0x" + set_fee().hex()
+    inner = {"type": "CALL", "from": TARGET, "to": OTHER, "input": "0x", "logs": [{"address": OTHER, "topics": [hexword(9)], "data": "0x", "position": "0x0"}]}
+    made = {"type": "CALL", "from": OWNERSHIP.agent.lower(), "to": TARGET, "input": action, "gasUsed": "0x10", "calls": [inner],
+            "logs": [{"address": TARGET, "topics": [hexword(7)], "data": "0x01", "position": "0x1"}]}  # emitted after its one call
+    top = {"type": "CALL", "from": OWNERSHIP.agent, "to": OWNERSHIP.voting, "input": "0x", "gasUsed": "0x99",
+           "calls": [{"type": "CALL", "from": OWNERSHIP.voting, "to": OWNERSHIP.agent, "input": "0x", "calls": [made]}]}
+    diff = {"pre": {TARGET.lower(): {"storage": {hexword(0): hexword(0)}}},
+            "post": {TARGET.lower(): {"storage": {hexword(0): hexword(5)}}, OTHER.lower(): {"storage": {hexword(1): hexword(3)}}}}
+    script = """
+      const asked = [];
+      globalThis.fetch = async (url, init) => {
+        const { method, params } = JSON.parse(init.body);
+        asked.push([url, method, params]);
+        const result = method === 'eth_getBlockByNumber' ? { number: '0x5', timestamp: '0x3e8' } : method === 'eth_call' ? '0x' + (604800).toString(16).padStart(64, '0')
+          : params[params.length - 1].tracer === 'callTracer' ? docs[1] : docs[2];
+        return { json: async () => ({ result }) };
+      };
+      const view = V.fromFacts(docs[0]), seen = V.fromFacts(docs[0], {}, await V.run(view, 'http://node.example'));
+      const done = V.fromFacts(Object.assign({}, docs[0], { vote_id: 7, executed: { tx: '0xabc', block: 9 } }));
+      const before = asked.length, traced = V.fromFacts(done.facts, {}, await V.run(done, 'http://node.example'));
+      return [asked, seen, view.script, traced.ran, asked.slice(before).map((a) => a[1]), V.RUNNER];
+    """
+    asked, seen, vote_script, traced, methods, runner = in_node(script, told, top, diff)
+    assert [a[1] for a in asked[:4]] == ["eth_getBlockByNumber", "eth_call", "debug_traceCall", "debug_traceCall"] and asked[0][2][0] == "latest"
+    call, block, config = asked[2][2]
+    assert call["to"] == OWNERSHIP.voting and call["data"] == vote_script and block == "0x5", "the script itself, run from the voting contract"
+    assert config["stateOverrides"] == {OWNERSHIP.voting: {"code": runner}}
+    assert config["blockOverrides"] == {"time": hex(1000 + 604800), "number": hex(5 + 604800 // 12)}, "after the voting time"
+    trace = seen["actions"][0]["trace"]
+    assert trace["decoded"]["function"] == "set_fee" and "simulated" not in trace and trace["calls"][0]["to"] == OTHER
+    assert (trace["calls"][0]["logs"][0]["position"], trace["logs"][0]["position"]) == ("0x0", "0x1"), "logs in the order they were emitted"
+    assert seen["simulation"] == {"chain": 1, "block": 5, "timestamp": 1000} and seen["gasUsed"] == "0x99"
+    assert seen["ran"] == {"tx": None, "error": ""}
+    assert {s["address"].lower(): (s["before"], s["after"]) for s in seen["slots"]} == {TARGET.lower(): (hexword(0), hexword(5)), OTHER.lower(): (hexword(0), hexword(3))}
+    assert methods == ["debug_traceTransaction", "debug_traceTransaction"] and traced["tx"] == "0xabc", "an executed vote: its own transaction"
+
+
+@node
+def test_tenderly_is_given_the_whole_vote_or_the_transaction_that_executed_it():
+    from urllib.parse import parse_qs, urlparse
+
+    doc = checked()
+    script = """
+      const view = V.fromFacts(docs[0]), done = V.fromFacts(Object.assign({}, docs[0], { vote_id: 7, executed: { tx: '0xabc', block: 9 } }));
+      return [V.tenderly(view), V.tenderly(done), V.RUNNER];
+    """
+    links, done, runner = in_node(script, facts(doc, nothing_public))
+    assert [one["label"] for one in links] == ["the whole vote"] and done == [{"label": "the transaction", "url": "https://dashboard.tenderly.co/tx/mainnet/0xabc"}]
+    url = urlparse(links[0]["url"])
+    query = {key: value[0] for key, value in parse_qs(url.query).items()}
+    assert url.netloc == "dashboard.tenderly.co" and url.path == "/simulator/new" and query["network"] == "1"
+    assert query["contractAddress"] == OWNERSHIP.voting.lower() and query["rawFunctionInput"] == doc["script"]
+    assert json.loads(query["stateOverrides"]) == {OWNERSHIP.voting.lower(): {"code": runner}}
+
+
+def test_library_reads_facts_with_no_node_as_calls_told_by_their_calldata(monkeypatch, capsys, tmp_path):
+    from vote_trace import read, record
+
+    monkeypatch.setattr(names, "sourcify", lambda chain_id, address: NO_SOURCE)
+    monkeypatch.setattr(names, "lookup", lambda *args, **kwargs: [])
+    monkeypatch.setattr(record, "lookup_signatures", lambda selectors: {})
+    monkeypatch.delenv("RPC_URL", raising=False)
+    monkeypatch.delenv("ETH_RPC_URL", raising=False)
+    told = facts(checked(), nothing_public)
+    view = read.from_facts(told)
+    assert verify(view)["ok"] and view["script"] == checked()["script"]
+    first = view["actions"][0]["trace"]
+    assert first["decoded"]["function"] == "set_fee" and first["simulated"] is False, "named by the functions of the facts, and not simulated"
+    assert view["labels"]["1"][TARGET.lower()][0]["name"] == "Fee setter" and view["actions"][1]["broadcast"]["chain"] == 100
+    assert facts(view, nothing_public) == told, "the facts are kept as they came"
+    path = tmp_path / "vote.json"
+    path.write_text(json.dumps(told))
+    assert text.main([str(path), "--color", "never"]) == 0
+    assert "set_fee" in capsys.readouterr().out
+
+
+# ---- a vote written as a script
+
+
+def test_form_of_a_vote_is_one_vote_of_the_library_with_calls_and_checks_and_nothing_else():
+    from vote_trace import write
+
+    assert write.style(CHECKS) == []
+    one = lambda body, before="": f'{before}with vote(OWNERSHIP, "A vote."):\n    {body}'
+    told = lambda source: " ".join(write.style(source))
+    assert write.style(one("assert 1")) == [] and write.style(one("with xvote(FRAXTAL, FRAXTAL.rpc):\n        assert 1")) == []
+    assert "a file is one vote" in told("x = 1\nassert x") and "a file is one vote" in told(one("assert 1") + "\n" + one("assert 2"))
+    assert "a file is one vote" in told("for dao in (OWNERSHIP, PARAMETER):\n    with vote(dao, 'A vote.'):\n        assert 1")
+    assert "nothing is checked" in told(one("x = 1"))
+    assert "line 1: no Import" in told(one("assert os", "import os\n"))
+    assert "no FunctionDef" in told(one("assert f", "def f():\n    pass\n")) and "no While" in told(one("while True:\n        assert 1"))
+    assert "leading underscore" in told(one("assert at.__globals__")) and "line 2" in told(one("assert ("))
+    assert "no address of a node" in told(one('with xvote(FRAXTAL, "https://node.example/key"):\n        assert 1'))
+
+
+def test_vote_is_written_with_the_names_of_the_library_and_names_no_node():
+    from vote_trace import write
+    from voting.xgov import chains
+
+    names_ = write._names({252: "http://fraxtal.example"})
+    assert {"xvote", "vote_test", "OWNERSHIP", "PARAMETER", "abi", "boa", "at", "data", "FRAXTAL", "ARBITRUM"} <= set(names_)
+    assert names_["FRAXTAL"].rpc == "http://fraxtal.example" and names_["FRAXTAL"].broadcaster is chains.FRAXTAL.broadcaster
+    assert names_["ARBITRUM"] == chains.ARBITRUM and chains.FRAXTAL.rpc != "http://fraxtal.example", "the library's own where none is given"
+
+
+def test_functions_of_a_contract_with_no_source_are_written_as_signatures():
+    from vote_trace import write
+
+    assert write._function("set_fee(uint256,address)") == {
+        "type": "function", "name": "set_fee", "stateMutability": "nonpayable", "outputs": [],
+        "inputs": [{"name": "", "type": "uint256"}, {"name": "", "type": "address"}],
+    }  # fmt: skip
+    read = write._function("route(uint256, (address,bytes)[]) view -> uint256, bool")
+    assert read["stateMutability"] == "view" and [o["type"] for o in read["outputs"]] == ["uint256", "bool"]
+    assert read["inputs"][1] == {"name": "", "type": "tuple[]", "components": [{"name": "", "type": "address"}, {"name": "", "type": "bytes"}]}
+
+
+def test_script_of_a_vote_is_run_with_its_checks_and_held_against_the_vote(monkeypatch):
+    import boa
+    from contextlib import contextmanager
+    from vote_trace import write
+
+    source = "fee: public(uint256)\nowner: address\n\n@deploy\ndef __init__(owner: address):\n    self.owner = owner\n\n@external\ndef set_fee(fee: uint256):\n    assert msg.sender == self.owner, 'agent only'\n    self.fee = fee\n"
+    target = boa.loads(source, OWNERSHIP.agent)
+    made, described = [], []
+
+    @contextmanager
+    def vote(dao, description):  # the calls are made by the agent, as in a vote; nothing of mainnet is here to create one on
+        described.append(description)
+        class Recorded:
+            resolve = lambda self: None
+            trace = lambda self: {"script": "0x" + b"".join(made).hex(), "description": description, "new_vote": {"to": dao.voting}}
+
+        with boa.env.anchor(), boa.env.prank(dao.agent):  # a vote leaves the fork as it was
+            yield Recorded()
+
+    monkeypatch.setattr(write, "vote", vote)
+    monkeypatch.setattr(boa, "fork", lambda url, **more: None)
+    written = f'''setter = at("{target.address}", "set_fee(uint256)", "fee() view -> uint256")
+
+with vote(OWNERSHIP, "Set the fee to five."):
+    assert setter.fee() == 0
+    setter.set_fee(5)
+    assert setter.fee() == 5 and data(setter.set_fee, 6) == bytes.fromhex("{(selector("set_fee(uint256)") + encode(["uint256"], [6])).hex()}")'''
+    view = write.run(written, "http://node.example")
+    assert view["debug"] == written and described == ["Set the fee to five."] and target.fee() == 0
+    with pytest.raises(AssertionError, match="line 6: assert setter.fee\\(\\) == 5 .*\n  the check does not hold"):
+        write.run(written.replace("setter.set_fee(5)", "setter.set_fee(4)"), "http://node.example")
+    with pytest.raises(AssertionError, match="line 5: setter.set_fee\\(5\\)\n  reverts in set_fee.*agent only"):
+        write.run(written.replace("OWNERSHIP", "PARAMETER"), "http://node.example")  # made by the agent of the DAO it names
+    with pytest.raises(AssertionError, match="line 3: with vote.*\n  a vote tells what it is for"):
+        write.run(written.replace('"Set the fee to five."', '" "'), "http://node.example")
+    monkeypatch.setattr(write, "fetch_abi", lambda chain_id, address: [])
+    with pytest.raises(AssertionError, match="line 1: setter = at.*\n  0x.* has no verified source on chain 1: name its functions"):
+        write.run(written.replace(', "set_fee(uint256)", "fee() view -> uint256")', ")"), "http://node.example")
+    with pytest.raises(AssertionError, match="not in the form of a vote"):
+        write.run("import os\n" + written, "http://node.example")
+    doc = {"new_vote": {"to": OWNERSHIP.voting}, "script": "0x", "debug": written}
+    write.same(doc, "http://node.example")
+    with pytest.raises(AssertionError, match="of another DAO"):
+        write.same({**doc, "new_vote": {"to": PARAMETER.voting}}, "http://node.example")
+    with pytest.raises(AssertionError, match="other calls than the vote"):
+        write.same({**doc, "script": "0x01"}, "http://node.example")
+    with pytest.raises(AssertionError, match="carries no script"):
+        write.same({"script": "0x"}, "http://node.example")
+
+
+def test_command_checks_a_vote_file_gives_its_facts_and_checks_the_facts_again(monkeypatch, capsys, tmp_path):
+    from vote_trace import write
+
+    monkeypatch.setattr(names, "sourcify", lambda chain_id, address: NO_SOURCE)
+    ran = []
+    monkeypatch.setattr(write, "run", lambda source, rpc, rpcs=None: ran.append((source, rpc)) or document(debug=source))
+    file = tmp_path / "vote.py"
+    file.write_text(CHECKS)
+    assert text.main([str(file), "--facts", "--rpc", "http://node.example"]) == 0
+    told = json.loads(capsys.readouterr().out)
+    assert told["debug"] == CHECKS and told["schema"] == 3 and ran == [(CHECKS, "http://node.example")]
+    monkeypatch.delenv("RPC_URL", raising=False)
+    assert text.main([str(file), "--facts"]) == 2 and "run on a fork" in capsys.readouterr().err, "a vote file is not passed on unchecked"
+
+    kept = tmp_path / "vote.json"
+    kept.write_text(json.dumps(told))
+    assert text.main([str(kept), "--check"]) == 1 and "give a node" in capsys.readouterr().err
+    monkeypatch.setattr(write, "run", lambda source, rpc, rpcs=None: {"script": checked()["script"], "new_vote": checked()["new_vote"]})
+    assert text.main([str(kept), "--check", "--rpc", "http://node.example"]) == 0 and "its checks hold" in capsys.readouterr().out
+    monkeypatch.setattr(write, "run", lambda source, rpc, rpcs=None: {"script": "0x00000001", "new_vote": checked()["new_vote"]})
+    assert text.main([str(kept), "--check", "--rpc", "http://node.example"]) == 1 and "other calls than the vote" in capsys.readouterr().err
+    kept.write_text(json.dumps({"text": "not a vote"}))
+    assert text.main([str(kept)]) == 2 and "not a vote" in capsys.readouterr().err

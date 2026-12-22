@@ -20,7 +20,7 @@ from eth_utils import keccak, to_checksum_address
 
 from voting.config import OWNERSHIP, PARAMETER, DAOParameters
 from vote_trace.document import (
-    Decoder, ETHEREUM, fetch_abi, lookup_signatures, parse_actions, _routes, _selector,
+    daos, Decoder, ETHEREUM, fetch_abi, lookup_signatures, parse_actions, _routes, _selector, _split, _stub,
 )  # fmt: skip
 from vote_trace.record import (
     _call, Recorder, _simulated, storage_hook,
@@ -206,6 +206,48 @@ def from_vote(
     if abis:
         recorder.resolve()
     return recorder
+
+
+def from_facts(facts: dict, rpc: Optional[str] = None, rpcs: Optional[dict[int, str]] = None) -> dict:
+    """The document of a vote from its facts (`vote_trace.document.facts`), with the facts kept under "facts".
+
+    A vote that is on chain is read from the chain (`from_vote`) where a node is given. Any other is read from
+    the call in the facts: each action made by the agent on a fork of Ethereum as it is now where a node is
+    given, and told by its calldata alone where none is; the calls on other chains are told by their calldata
+    either way. Names and ABIs are looked up here; those of the facts stand for what no source tells."""
+    dao = daos()[facts["dao"]] if isinstance(facts["dao"], str) else DAOParameters(
+        agent=facts["dao"]["agent"], voting=facts["dao"]["voting"], token="", quorum=0)  # fmt: skip
+    if facts.get("vote_id") is not None and rpc:
+        return {**from_vote(dao, facts["vote_id"], rpc, rpcs).trace(), "facts": facts}
+    data = bytes.fromhex(facts["new_vote"]["data"][2:])
+    assert data[:4] == _selector("newVote(bytes,string,bool,bool)"), "new_vote.data is not a call of newVote"
+    script, metadata = decode(["bytes", "string", "bool", "bool"], data[4:])[:2]
+    recorder = Recorder(dao, facts.get("description", ""))
+    recorder.metadata, recorder.vote_id = metadata, facts.get("vote_id")
+    recorder.state, recorder.created, recorder.executed = facts.get("state"), facts.get("created"), facts.get("executed")
+    for chain, addresses in (facts.get("names") or {}).items():
+        for address, name in addresses.items():
+            recorder.label(address, name, None if chain == "*" else int(chain))
+    for function in facts.get("functions") or []:
+        name, types = function["signature"].split("(", 1)
+        inputs = [{"name": n, "type": t} for n, t in zip(function["names"], _split(types[:-1]))]
+        recorder.add_abi([{"type": "function", "name": name, "inputs": inputs}])
+    actions = parse_actions(dao, script)
+    if rpc:
+        boa.fork(rpc, allow_dirty=True)
+        with storage_hook(), boa.env.anchor():
+            recorder.simulation = _simulated()
+            for target, calldata, value in actions:
+                recorder.add_call(ETHEREUM, _call(recorder, target, calldata, value, dao.agent))
+    else:
+        for target, calldata, value in actions:
+            recorder.add_call(ETHEREUM, _stub(dao.agent, target, calldata, value))
+    recorder.resolve()
+    view = recorder.trace()
+    if not rpc:
+        for action in view["actions"]:
+            action["trace"]["simulated"] = False
+    return {**view, "facts": facts}
 
 
 def main(argv=None):

@@ -476,15 +476,24 @@ def _rpcs() -> dict[int, str]:
 
 
 def _document(chosen, rpc: Optional[str], fresh: bool = False) -> dict:
-    """A document from a file, from the input (`-`), or of a vote (vote_trace.store: its file, or the chain)."""
-    if chosen == "-":
-        return json.load(sys.stdin)
-    if isinstance(chosen, str):
-        return json.load(open(chosen))
+    """A document from a file, from the input (`-`), by its key, or of a vote (vote_trace.store: its file, or the
+    chain). The facts of a vote are read into its document here (`vote_trace.read.from_facts`): with a node its
+    calls are simulated, with none they are told by their calldata alone."""
     from vote_trace import share, store
 
-    if chosen[0] == "key":
-        return share.fetch(chosen[1])
+    if isinstance(chosen, str) and chosen.endswith(".py"):  # a vote written as a script: checked and run here
+        from vote_trace import write
+
+        assert rpc, "a vote written as a script is run on a fork: give a node (--rpc, RPC_URL)"
+        return write.run(open(chosen, encoding="utf-8").read(), rpc, _rpcs())
+    if isinstance(chosen, str) or chosen[0] == "key":
+        doc = json.load(sys.stdin) if chosen == "-" else json.load(open(chosen)) if isinstance(chosen, str) else share.fetch(chosen[1])
+        assert isinstance(doc, dict) and ("actions" in doc or "new_vote" in doc), "not a vote: neither its document nor its facts"
+        if "actions" in doc:  # a document, not the facts of a vote
+            return doc
+        from vote_trace.read import from_facts
+
+        return from_facts(doc, rpc, _rpcs())
     return store.load(*chosen, rpc=rpc, rpcs=_rpcs(), fresh=fresh, tell=lambda text: print(f"vote-trace: {text}", file=sys.stderr, flush=True))
 
 
@@ -492,7 +501,7 @@ def _pin(chosen: list, documents: list[dict]) -> int:
     """Put documents on IPFS and print the key of each. A draft whose description is not pinned gets it pinned
     first, and its file written again: with no metadata a vote is created with no text."""
     from vote_trace import share
-    from vote_trace.document import new_vote_calldata, verify
+    from vote_trace.document import facts, new_vote_calldata, verify
 
     try:  # the token may stand in the .env of the project, where `voting` reads it
         from dotenv import load_dotenv
@@ -511,10 +520,10 @@ def _pin(chosen: list, documents: list[dict]) -> int:
 
                 doc["new_vote"]["metadata"] = _pin_to_ipfs(doc["description"])
                 doc["new_vote"]["data"] = "0x" + new_vote_calldata(bytes.fromhex(doc["script"][2:]), doc["new_vote"]["metadata"]).hex()
-                if isinstance(one, str) and one != "-":
-                    json.dump(doc, open(one, "w"))
+                if isinstance(one, str) and one.endswith(".json"):
+                    json.dump(facts(doc) if doc.get("facts") else doc, open(one, "w"))
                 print(f"vote-trace: {name}: the description is pinned ({doc['new_vote']['metadata']})", file=sys.stderr)
-            key = share.pin(doc)
+            key = share.pin(facts(doc))  # the facts are what is passed on: small, so the key is checked against them
         except (AssertionError, ValueError, OSError) as error:
             print(f"vote-trace: {name}: {error}", file=sys.stderr)
             return 1
@@ -549,6 +558,8 @@ def main(argv=None):
     parser.add_argument("--vim", action="store_true", help="walk it in vim as a tree: <CR> opens the row under the cursor")
     parser.add_argument("--page", action="store_true", help="the page in the browser, on localhost: a draft has the button that sends newVote from the wallet")
     parser.add_argument("--calldata", action="store_true", help="only the calldata of newVote, to send with another tool")
+    parser.add_argument("--facts", action="store_true", help="only the facts of the vote as JSON: what is passed on, small enough to paste")
+    parser.add_argument("--check", action="store_true", help="run the script that the vote carries on a fork: its checks must hold and its calls must be those of the vote")
     parser.add_argument("--pin", action="store_true", help="put the documents on IPFS (PINATA_JWT) and give the key of each, to pass on in place of the document")
     args = parser.parse_args(argv)
     from vote_trace import store
@@ -557,7 +568,9 @@ def main(argv=None):
         chosen = store.select(args.documents, args.dao)
         assert chosen or not args.calldata, "--calldata takes the document of a draft"
         if chosen:
-            documents = [_document(one, args.rpc, args.fresh) for one in chosen]
+            assert not (args.check and any(isinstance(one, str) and one.endswith(".py") for one in chosen)), "--check takes the facts of a vote: a vote file is checked whenever it is read"
+            reading = None if args.check else args.rpc  # a check runs the script itself: its calls need no simulation before it
+            documents = [_document(one, reading, args.fresh) for one in chosen]
         else:  # the list: the latest votes, those traced before as they are and the others as one row each
             documents = store.latest(args.dao, args.rpc, args.last)
             if not args.rpc:
@@ -566,6 +579,24 @@ def main(argv=None):
     except (AssertionError, OSError, ValueError, KeyError) as error:
         print(f"vote-trace: {error}", file=sys.stderr)
         return 2
+    if args.facts:
+        from vote_trace.document import facts
+
+        for doc in documents:
+            print(json.dumps(facts(doc), separators=(",", ":")))
+        return 0
+    if args.check:
+        from vote_trace import write
+
+        try:
+            assert args.rpc, "a script is run on a fork: give a node (--rpc, RPC_URL)"
+            for one, doc in zip(chosen, documents):
+                write.same(doc, args.rpc, _rpcs())
+                print(f"✓ {one if isinstance(one, str) else one[1]}: its checks hold, and the calls its script makes are those of the vote")
+        except AssertionError as error:
+            print(f"vote-trace: {error}", file=sys.stderr)
+            return 1
+        return 0
     args.documents = [one if isinstance(one, str) else one[1] if one[0] == "key" else f"{one[0]}:{one[1]}" for one in chosen] or [""] * len(documents)
     if args.pin:
         return _pin(chosen, documents)
@@ -577,7 +608,8 @@ def main(argv=None):
             print("vote-trace: nothing traced to show: name a vote or a document", file=sys.stderr)
             return 2
         names = [os.path.splitext(os.path.basename(name))[0] for _, name in shown]
-        preview.serve(preview.render(*[doc for doc, _ in shown], names=names), browse=not os.getenv("VOTE_TRACE_NO_BROWSER"))
+        # facts go to the page as they are: it reads them itself
+        preview.serve(preview.render(*[doc.get("facts") or doc for doc, _ in shown], names=names), browse=not os.getenv("VOTE_TRACE_NO_BROWSER"))
         return 0
     if args.calldata:
         from vote_trace.document import verify
