@@ -18,6 +18,7 @@ from boa.util.abi import abi_decode
 
 from voting.context import use_dao, use_prepare_calldata, use_clean_prepare_calldata, get_dao
 from voting.live_env import LiveEnv
+from vote_trace.record import recording
 
 if TYPE_CHECKING:
     from voting.xgov.chains import Chain
@@ -231,6 +232,9 @@ def vote(
     Inside the `with` block, any call to a mutable function on an
     ABIContract will have its calldata captured. The payload is
     stored as a list of [target_address, calldata] pairs.
+
+    Yields the recorder of the vote (`vote_trace.record`): what the vote calls,
+    as a document. With VOTE_TRACE_DIR set it is written there for every vote.
     """
     # TODO forbid ops like deploying contracts inside to keep the vote clean
 
@@ -250,6 +254,8 @@ def vote(
             _generate_preview(dao, captured_actions)
             _create_vote(dao, captured_actions, description, live_env)
 
+        # Entered first, so it closes last: the simulated execution of the vote is recorded too.
+        recorder = stack.enter_context(recording(dao, description))
         stack.callback(_cleanup)
 
         stack.enter_context(boa.env.prank(dao.agent)) 
@@ -257,7 +263,7 @@ def vote(
         stack.enter_context(use_dao(dao))
         stack.enter_context(use_prepare_calldata(_patched_prepare_calldata))
 
-        yield
+        yield recorder
 
 
 @contextmanager

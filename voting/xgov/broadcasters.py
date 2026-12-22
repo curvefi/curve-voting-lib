@@ -266,7 +266,12 @@ class TaikoGenericBroadcaster(BaseBroadcaster):
 
 
 # Instances used by chains
-STORAGE_PROOFS = StorageProofsBroadcaster("0x7BA33456EC00812C6B6BB6C1C3dfF579c34CC2cc")
+# XYZBroadcaster 0.0.3: the Broadcast event carries the messages. Read by the verifiers on Curve Block Oracle
+STORAGE_PROOFS = StorageProofsBroadcaster("0xDa00628311FD4f37bCA15b4fbc7F7cc1DDbfca57")
+# XYZBroadcaster 0.0.2, read by the verifiers of Sonic, Celo and Unichain until they move to the one above
+STORAGE_PROOFS_LEGACY = StorageProofsBroadcaster(
+    "0x7BA33456EC00812C6B6BB6C1C3dfF579c34CC2cc", abi_key="storage_proofs_legacy"
+)
 OPTIMISM_MAINNET = OptimismBroadcaster("0x8e1e5001c7b8920196c7e3edf2bcf47b2b6153ff")
 BASE = OptimismBroadcaster("0xcb843280c5037acfa67b8d4adc71484ced7c48c9")
 MANTLE = OptimismBroadcaster("0xB50B9a0D8A4ED8115Fe174F300465Ea4686d86Df")

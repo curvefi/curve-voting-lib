@@ -19,8 +19,12 @@ dependencies = [
     "requests>=2.32.4",
 ]
 
+[project.scripts]
+# a vote as text in the terminal: vote-trace 1541, vote-trace --vim, vote-trace out/vote.json
+vote-trace = "vote_trace.viewer.text:main"
+
 [tool.hatch.build.targets.wheel]
-packages = ["voting"]
+packages = ["voting", "vote_trace"]
 
 [tool.uv]
 # titanoboa pins mkdocs-material==9.5.41 (docs-only, never imported at runtime), which holds back
