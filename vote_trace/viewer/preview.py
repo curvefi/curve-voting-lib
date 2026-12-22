@@ -124,7 +124,7 @@ def page(votes: list[dict], title: str = TITLE, lead: str = LEAD, note: str = ""
 </main>
 <script type="application/json" id="votes-data">{_json(votes)}</script>
 <script>{_asset("vote-trace.js")}</script>
-<script>VoteTrace.mount(document.getElementById("votes"), JSON.parse(document.getElementById("votes-data").textContent), {{open: true}});</script>
+<script>VoteTrace.mount(document.getElementById("votes"), JSON.parse(document.getElementById("votes-data").textContent), {{open: true, debugTemplate: {_json(_asset("debug.py"))}}});</script>
 </body></html>
 """
 

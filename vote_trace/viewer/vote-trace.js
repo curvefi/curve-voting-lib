@@ -268,6 +268,13 @@
   }
   /** A document of any schema as the page reads it: schema 2. */
   function norm(doc) {
+    if (doc?.script_matches !== undefined && !doc.schema) {
+      throw new Error('This is a summary. Open the original trace JSON or its IPFS CID.');
+    }
+    if (doc && typeof doc.text === 'string' && !doc.actions) {
+      throw new Error('This is only the vote description. Open the trace JSON or use the CID printed by vote-trace --pin vote.json.');
+    }
+    if (!doc || !Array.isArray(doc.actions) || !doc.dao) throw new Error('Expected a vote trace with dao and actions.');
     if (doc._norm) return doc;
     if (![1, 2].includes(doc.schema)) throw new Error('unknown trace schema: ' + doc.schema);
     doc.actions = (doc.actions || []).map((a) => Object.assign(a, {
@@ -411,6 +418,100 @@
     })).filter((g) => g.storage.length || g.logs.length);
   }
 
+  const namesOf = (doc, chain, address) => ((doc.labels || {})[chain] || {})[address.toLowerCase()] || ((doc.labels || {})['*'] || {})[address.toLowerCase()] || [];
+
+  function splitCalls(frame) {
+    let simulated = (frame.calls || []).slice();
+    const carried = (frame.carries || []).map((c) => {
+      const made = simulated.find((s) => s.to.toLowerCase() === c.to.toLowerCase() && s.input === c.input);
+      if (!made) return c;
+      simulated = simulated.filter((s) => s !== made); // the simulation made this very call: its row takes the outcome
+      return Object.assign({}, made, { carries: c.carries });
+    });
+    return { carried, simulated };
+  }
+
+  /** The intent and effects of the vote for review. Use the original trace for replay. */
+  function voteSummary(doc, result = verify(doc)) {
+    const name = (chain, address) => namesOf(doc, chain, address)[0]?.name;
+    function call(frame, chain, broadcast) {
+      const { to, value, decoded, simulated } = frame;
+      const { carried } = splitCalls(frame);
+      const row = { to, name: name(chain, to), simulated, error: frame.error };
+      if (big(value)) row.value = value;
+      if (decoded?.args) {
+        row.signature = decoded.signature;
+        // Only omit bytes that verify() matched to an expanded call.
+        row.args = decoded.args;
+        if (result.ok && (carried.length || broadcast)) {
+          const payload = decoded.args.find((a) => a.type === (broadcast ? MESSAGES : 'bytes'));
+          row.args = decoded.args.filter((a) => a !== payload);
+        }
+      }
+      if (!result.ok || !decoded?.args) row.input = frame.input;
+      if (carried.length) row.carries = carried.map((child) => call(child, chain));
+      if (broadcast) {
+        const { chain, agent, note, calls } = broadcast;
+        row.broadcast = { chain, agent, note, calls: calls.map((child) => call(child, chain)) };
+      }
+      return row;
+    }
+
+    const errors = [];
+    frames(doc, (frame, chain) => {
+      if (frame.error) errors.push({ chain, to: frame.to, signature: frame.decoded?.signature, reason: frame.revertReason || frame.error });
+    });
+    const summary = {
+      dao: doc.dao, vote_id: doc.vote_id, status: status(doc), description: doc.description,
+      script_hash: doc.script_hash, script_matches: result.ok, simulation: doc.simulation,
+      actions: doc.actions.map((a) => call({ ...a.trace, value: a.value }, '1', a.broadcast)),
+      changes: changes(doc).map(({ chain, address, storage, logs }) => ({
+        chain, address, name: name(chain, address),
+        storage: storage.map(({ address, ...write }) => write),
+        logs: logs.map((log) => log.decoded?.args ? log.decoded : log),
+      })),
+    };
+    if (!result.ok) {
+      summary.script = doc.script;
+      summary.failed_checks = result.checks.filter((check) => !check.ok).map((check) => check.text);
+    }
+    if (errors.length) summary.errors = errors;
+    return summary;
+  }
+
+  function debugIssue(doc, result) {
+    const sim = doc.simulation;
+    if (sim?.chain !== 1 || !Number.isSafeInteger(sim.block) || !Number.isSafeInteger(sim.timestamp)) {
+      return 'Debug needs a recorded Ethereum fork block and timestamp.';
+    }
+    if (!result.ok) return 'Cannot replay: the script and the displayed actions do not match.';
+    return '';
+  }
+
+  function debugScript(doc, template) {
+    const issue = debugIssue(doc, verify(doc));
+    if (issue) throw new Error(issue);
+    const actions = doc.actions.map(({ to, value, data, trace }) => {
+      const logs = [];
+      walk(trace, (frame) => logs.push(...(frame.logs || [])), '1');
+      logs.sort((a, b) => num(a.position) - num(b.position));
+      const call = [trace, ...(trace.carries || [])].map((f) => f.decoded.signature).join(' -> ');
+      const events = logs.map((log) => [log.address.toLowerCase(), log.topics.map((t) => '0x' + big(t).toString(16)), log.data.toLowerCase()]);
+      return { call, to: String(to), value: String(value ?? 0), data: String(data), events };
+    });
+    const slots = changes(doc).filter((g) => g.chain === '1').flatMap((g) => g.storage.map((w) => ({
+      address: String(g.address), name: String(w.var || 'slot'), slot: String(w.slot), before: String(w.before), after: String(w.after),
+    })));
+    // Only strings, integers and containers with fixed keys. No document text becomes Python code.
+    const plan = {
+      block: doc.simulation.block, timestamp: doc.simulation.timestamp,
+      advance_vote_time: Number(Boolean(doc.gasUsed && (doc.vote_id == null || doc.state?.open))),
+      agent: String(doc.dao.agent), voting: String(doc.dao.voting),
+      hash: toHex(keccak256(fromHex(doc.script))), actions, slots,
+    };
+    return template.replace('PLAN = {}', () => 'PLAN = ' + JSON.stringify(plan, null, 4));
+  }
+
   // ------------------------------------------------------------------ text
 
   const group3 = (digits) => (digits.length > 4 ? digits.replace(/\B(?=(\d{3})+(?!\d))/g, '\u2009') : digits);
@@ -494,6 +595,13 @@
   const GATEWAYS = ['https://ipfs.filebase.io/ipfs/', 'https://gateway.pinata.cloud/ipfs/', 'https://gw.ipfs-lens.dev/ipfs/', 'https://ipfs.io/ipfs/', 'https://dweb.link/ipfs/'];
   const isKey = (text) => /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,})$/.test(text);
 
+  // Only take the CID from a pasted URL. Fetch through the configured gateways.
+  function parseKey(text) {
+    if (isKey(text)) return text;
+    const link = /^(?:ipfs:(?:\/\/)?|https?:\/\/[^/\s?#]+\/ipfs\/)([^/\s?#]+)\/?(?:[?#].*)?$/i.exec(text);
+    return link && isKey(link[1]) ? link[1] : null;
+  }
+
   /** The sha-256 that a key names, where it names one of the bytes themselves (a raw CID, bafkrei…); else null:
    *  a key of another kind names a tree of blocks, which the page does not build. */
   function keyDigest(key) {
@@ -510,7 +618,7 @@
     return out.length >= 36 && out[0] === 1 && out[1] === 0x55 && out[2] === 0x12 && out[3] === 0x20 ? toHex(Uint8Array.from(out.slice(4, 36))) : null;
   }
 
-  /** The document a key names, from the first gateway that gives it: {doc, checked, from}. `checked` tells that
+  /** The document a key names, from the first gateway that gives it: {doc, json, checked, from}. `checked` tells that
    *  the bytes are those the key names; a gateway that gives other bytes is passed over. */
   async function fromKey(key, gateways) {
     const want = keyDigest(key);
@@ -523,7 +631,8 @@
         clearTimeout(timer);
         if (!response.ok) throw new Error('HTTP ' + response.status);
         if (want && toHex(new Uint8Array(await root.crypto.subtle.digest('SHA-256', bytes))) !== want) throw new Error('gave other bytes than the key names');
-        return { doc: JSON.parse(new TextDecoder().decode(bytes)), checked: Boolean(want), from: host };
+        const json = new TextDecoder().decode(bytes);
+        return { doc: JSON.parse(json), json, checked: Boolean(want), from: host };
       } catch (error) { throw new Error(host + ': ' + (error && error.message ? error.message : error)); }
     };
     try { return await Promise.any((gateways || GATEWAYS).map(ask)); } catch (all) {
@@ -555,7 +664,6 @@
       infos.push(info);
       return h('span', { class: 'tok ' + cls, 'data-i': infos.length - 1, 'data-a': info.kind === 'address' ? info.value.toLowerCase() : null, tabindex: 0, role: 'button' }, text);
     }
-    const namesOf = (doc, chain, address) => ((doc.labels || {})[chain] || {})[address.toLowerCase()] || ((doc.labels || {})['*'] || {})[address.toLowerCase()] || [];
     const nameOf = (doc, chain, address) => (namesOf(doc, chain, address).find((n) => !S.off.includes(n.source)) || {}).name;
     function who(ctx, address, chain) {
       chain = chain || ctx.chain;
@@ -673,13 +781,7 @@
     /** A call the script itself tells of, marked with its chain. Under it the calls it carries (`first`: those of a
      *  broadcast, on their chain), then, in the trace view, what the simulation made of it. */
     function first(ctx, frame, depth, number, firstKids) {
-      let simulated = (frame.calls || []).slice();
-      const carried = (frame.carries || []).map((c) => {
-        const made = simulated.find((s) => s.to.toLowerCase() === c.to.toLowerCase() && s.input === c.input);
-        if (!made) return c;
-        simulated = simulated.filter((s) => s !== made); // the simulation made this very call: its row takes the outcome
-        return Object.assign({}, made, { carries: c.carries });
-      });
+      const { carried, simulated } = splitCalls(frame);
       const trace = S.view === 'trace';
       const rest = trace ? simulated.filter(visible) : [];
       const own = (firstKids ? 1 : 0) + carried.length;
@@ -723,6 +825,50 @@
     const linked = (text) => text.split(/(https?:\/\/[^\s)\]]+)/g).map((part, i) => (i % 2 ? h('a', { href: part, rel: 'noopener' }, part) : part));
     const veCRV = (value) => { const n = Number(big(value) / 10n ** 15n) / 1000; return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : n.toFixed(0); };
 
+    // Python as it is read: comments, strings and keywords told apart. Text only, nothing of it is run here.
+    const PYTHON = /(#[^\n]*)|("""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|\b(def|return|if|not|raise|with|for|in|assert|import|from|as|and|or|else|elif|None|True|False)\b/g;
+    function python(code) {
+      const out = [];
+      let at = 0;
+      for (const m of code.matchAll(PYTHON)) {
+        if (m.index > at) out.push(code.slice(at, m.index));
+        out.push(h('span', { class: m[1] ? 'c' : m[2] ? 's' : 'k' }, m[0]));
+        at = m.index + m[0].length;
+      }
+      out.push(code.slice(at));
+      return out;
+    }
+
+    /** The replay script of a vote: a button, and the panel it opens, where the script is read before it is
+     *  downloaded or copied. The code comes first, the data the page put into it (PLAN) after it. */
+    function debugPanel(doc, result) {
+      const issue = debugIssue(doc, result);
+      const panel = h('div', { class: 'code', hidden: true });
+      const button = h('button', {
+        type: 'button', class: 'copy', disabled: Boolean(issue), 'aria-expanded': 'false',
+        title: issue || 'Read the replay script here: an Ethereum fork, the actions, and checks of storage and events. Then download it and run it with uv and RPC_URL.',
+        onclick: () => {
+          if (!panel._built) {
+            panel._built = true;
+            const script = debugScript(doc, options.debugTemplate);
+            const download = h('button', { type: 'button', class: 'copy', onclick: () => {
+              const url = URL.createObjectURL(new Blob([script], { type: 'text/plain' }));
+              h('a', { href: url, download: 'vote-debug.py' }).click();
+              setTimeout(() => URL.revokeObjectURL(url), 1000);
+            } }, 'download');
+            panel.append(
+              h('p', { class: 'muted' }, h('b', {}, 'vote-debug.py'), ` · ${count(script.split('\n').length, 'line')} · replays the actions of Ethereum on a local fork and checks the storage and the events against this trace; it sends nothing · `,
+                download, ' · ', copyButton('copy', script)),
+              h('p', { class: 'muted' }, 'run it: ', h('code', {}, 'RPC_URL=<an archive node of Ethereum> uv run --script vote-debug.py')),
+              h('pre', { tabindex: 0, 'aria-label': 'vote-debug.py' }, python(script)));
+          }
+          panel.hidden = !panel.hidden;
+          button.setAttribute('aria-expanded', String(!panel.hidden));
+        },
+      }, 'Debug .py');
+      return { button, panel };
+    }
+
     function about(entry) {
       const doc = entry.doc, hd = entry.head, ctx = { doc, chain: '1' }, lines = [];
       const state = hd.status, s = doc.state;
@@ -744,12 +890,17 @@
       if (entry.source) lines.push(h('p', { class: 'muted' }, 'opened by the key ', h('code', {}, entry.source.key), ` from ${entry.source.from} · `,
         entry.source.checked ? h('span', { class: 'ok' }, '✓ the document is the one the key names (sha-256)') : 'a key of this kind is not checked against the document here: the check of the rows below is what holds'));
       const result = verify(doc);
+      const copy = copyButton('Copy JSON', () => JSON.stringify({ trace_cid: entry.source?.key, ...voteSummary(doc, result) }));
+      copy.title = 'Copy a summary of the actions and their effects. Use the original trace for replay.';
       const hash = doc.script_hash || toHex(keccak256(fromHex(doc.script)));
       const sim = doc.simulation && doc.simulation.block ? `simulated on block ${group3(String(doc.simulation.block))} of Ethereum` : hd.calls > hd.actions ? 'simulated' : 'not simulated: read from the script alone';
+      const debug = options.debugTemplate ? debugPanel(doc, result) : null;
       lines.push(h('p', {},
         tok(result.ok ? 'chip ok' : 'chip bad', result.ok ? '✓ rows match the script' : '✗ rows do not match the script', { kind: 'checks', result }),
         h('span', { class: 'muted' }, ' script '), tok('hex', hash.slice(0, 10) + '…' + hash.slice(-6), { kind: 'hex', value: doc.script, type: 'bytes', name: 'script of the vote, keccak ' + hash }),
-        h('span', { class: 'muted' }, ` · ${sim}`)));
+        h('span', { class: 'muted' }, ` · ${sim} · `), copy,
+        debug ? [' · ', debug.button] : ''));
+      if (debug) lines.push(debug.panel);
       const noted = new Map(), unread = new Set(); // how each other chain was simulated, and which were only read from the script
       for (const { broadcast } of doc.actions) {
         if (!broadcast) continue;
@@ -804,7 +955,7 @@
     function copyButton(label, text) {
       const button = h('button', { type: 'button', class: 'copy', onclick: async (e) => {
         e.preventDefault(); e.stopPropagation();
-        try { await navigator.clipboard.writeText(text); button.textContent = 'copied'; } catch (error) { button.textContent = 'copying is not allowed here'; }
+        try { await navigator.clipboard.writeText(typeof text === 'function' ? text() : text); button.textContent = 'copied'; } catch (error) { button.textContent = 'copying is not allowed here'; }
         setTimeout(() => { button.textContent = label; }, 1500);
       } }, label);
       return button;
@@ -834,7 +985,12 @@
         if (!entry.doc) {
           const waiting = row('note', '', 1, h('span', { class: 'muted' }, 'loading…'));
           el.append(waiting);
-          try { entry.doc = norm(await (await fetch(entry.src)).json()); } catch (error) { waiting.querySelector('.muted').textContent = 'the trace of this vote could not be loaded: ' + error.message; return; }
+          try {
+            entry.doc = norm(await (await fetch(entry.src)).json());
+          } catch (error) {
+            waiting.querySelector('.muted').textContent = 'the trace of this vote could not be loaded: ' + error.message;
+            return;
+          }
           waiting.remove();
         }
         el.append(...voteRows(entry).flat(Infinity).filter(Boolean));
@@ -904,7 +1060,6 @@
     const said = h('span', { class: 'muted small said' });
     const say = (text, cls) => { said.className = 'small said ' + (cls || 'muted'); said.textContent = text; };
     function add(doc, name, source) {
-      if (!doc || typeof doc !== 'object' || !Array.isArray(doc.actions) || !doc.dao) throw new Error('not the document of a vote');
       const entry = { doc: norm(doc), src: null, name: name || '', source: source || null };
       entry.head = head(entry.doc);
       let key = source ? source.key : (entry.head.key || name || 'pasted').toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -932,14 +1087,16 @@
     async function openText(text, name) {
       text = (text || '').trim();
       if (!text) return;
-      if (isKey(text)) return openKey(text);
+      const key = parseKey(text);
+      if (key) return openKey(key);
+      if (!text.startsWith('{')) return say('Enter a vote trace JSON, its CID or an IPFS link.', 'err');
       try {
-        add(JSON.parse(text), name || '');
+        add(JSON.parse(text), name);
         box.value = '';
         say('Opened from the text: nothing left this page. To pass it on by a key: vote-trace --pin vote.json');
-      } catch (error) { say('Neither a document (JSON) nor a key: ' + error.message, 'err'); }
+      } catch (error) { say(error.message, 'err'); }
     }
-    const box = h('input', { type: 'text', id: 'vt-open', placeholder: 'paste a document (JSON) or its key, or drop a file', 'aria-label': 'Open a vote', autocomplete: 'off', spellcheck: 'false',
+    const box = h('input', { type: 'text', id: 'vt-open', placeholder: 'Paste trace JSON, CID or IPFS link, or drop a file', 'aria-label': 'Open a vote', autocomplete: 'off', spellcheck: 'false',
       onpaste: (e) => { const text = e.clipboardData && e.clipboardData.getData('text'); if (text) { e.preventDefault(); box.value = text.length > 80 ? '' : text.trim(); openText(text); } },
       onkeydown: (e) => { if (e.key === 'Enter') openText(box.value); } });
     const file = h('input', { type: 'file', accept: '.json,application/json', hidden: true, 'aria-label': 'A document to open',
@@ -1045,16 +1202,19 @@
       const hash = root.location && root.location.hash ? decodeURIComponent(root.location.hash.slice(1)) : '';
       const target = hash ? nodes.find((n) => n.id === hash) : null;
       if (target) { await target._build(); target.open = true; if (target.scrollIntoView) target.scrollIntoView({ block: 'start' }); }
-      else if (options.open && isKey(hash)) await openKey(hash); // the address carries the key of a document
+      else if (options.open) {
+        const key = parseKey(hash);
+        if (key) await openKey(key);
+      }
     };
     root.addEventListener('hashchange', goto);
     if (nodes.length <= 3) nodes.forEach((n) => { n._build(); n.open = true; });
     goto();
-    if (options.open && !nodes.length) { empty.hidden = false; empty.textContent = 'No vote here yet: paste the document of one above, or its key.'; }
+    if (options.open && !nodes.length) { empty.hidden = false; empty.textContent = 'Paste the IPFS link or CID of a vote trace above, or drop a trace JSON file here.'; }
     return { entries, nodes, add, openKey, openText };
   }
 
-  const api = { keccak256, selectorOf, decodeAbi, splitTypes, buildScript, newVoteCalldata, toHex, fromHex, toChecksum, parseScript, fromScript, norm, head, status, verify, changes, compact, readings, isKey, keyDigest, fromKey, mount };
+  const api = { keccak256, selectorOf, decodeAbi, splitTypes, buildScript, newVoteCalldata, toHex, fromHex, toChecksum, parseScript, fromScript, norm, head, status, verify, changes, voteSummary, debugScript, compact, readings, isKey, parseKey, keyDigest, fromKey, mount };
   root.VoteTrace = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

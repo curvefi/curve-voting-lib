@@ -489,7 +489,93 @@ def test_page_reads_a_document_by_its_key_and_checks_the_bytes():
       let refused = '';
       try { await V.fromKey(key, ['https://liar.example/ipfs/']); } catch (error) { refused = error.message; }
       const other = await V.fromKey('Qm' + 'a'.repeat(44), ['https://fair.example/ipfs/']);
-      return [V.isKey(key), V.isKey('1541'), V.keyDigest(key), found.checked, found.from, V.verify(V.norm(found.doc)).ok, seen.length, refused.includes('other bytes'), other.checked];
+      return [V.isKey(key), V.isKey('1541'), V.keyDigest(key), found.checked, found.from, V.verify(V.norm(found.doc)).ok, found.json === docs[1], seen.length, refused.includes('other bytes'), other.checked];
     """
     digest = __import__("hashlib").sha256(data.encode()).hexdigest()
-    assert in_node(script, doc, data, key) == [True, False, "0x" + digest, True, "fair.example", True, 4, True, False]
+    assert in_node(script, doc, data, key) == [True, False, "0x" + digest, True, "fair.example", True, True, 4, True, False]
+
+
+@node
+def test_viewer_accepts_ipfs_links_but_only_uses_the_cid():
+    key = raw_key(b"trace")
+    links = [key, f"ipfs:{key}", f"ipfs://{key}", f"https://gateway.example/ipfs/{key}?download=1"]
+    invalid = ["ipfs:", "ipfs://bad", f"ipfs://{key}/other.json", '{"text":"ipfs:example"}']
+    assert in_node("return docs.map(V.parseKey);", *links, *invalid) == [key] * len(links) + [None] * len(invalid)
+
+
+@node
+def test_viewer_distinguishes_a_vote_description_from_its_trace():
+    script = """
+      try { V.norm(docs[0]); } catch (error) { return error.message; }
+    """
+    message = in_node(script, {"text": "Update oracles"})
+    assert "description" in message and "vote-trace --pin" in message
+
+
+@node
+def test_vote_summary_keeps_remote_actions_and_nested_effects_without_the_call_tree():
+    doc = document()
+    read = dict(doc["actions"][0]["trace"], type="STATICCALL", output="0xdeadbeef")
+    write = {"address": TARGET, "slot": "0x01", "before": "0x01", "after": "0x02"}
+    log = {"address": TARGET, "topics": ["0x12"], "data": "0x34"}
+    doc["actions"][0]["trace"]["calls"] = [
+        read, dict(read, error="reverted", revertReason="bad price"),
+        dict(read, type="CALL", storage=[write], logs=[log]),
+    ]
+    out = in_node("return V.voteSummary(docs[0]);", doc)
+    assert out["script_matches"] and out["script_hash"] == doc["script_hash"]
+    assert out["actions"][0]["args"][0]["value"] == "5"
+    remote = out["actions"][1]["broadcast"]
+    assert remote["chain"] == 100 and remote["calls"][0]["simulated"] is False
+    assert remote["calls"][0]["signature"] == "set_fee(uint256,address)"
+    assert out["changes"][0]["storage"] == [{"slot": "0x01", "before": "0x01", "after": "0x02"}]
+    assert out["changes"][0]["logs"] == [log]
+    assert out["errors"][0]["reason"] == "bad price"
+    assert "0xdeadbeef" not in json.dumps(out) and "new_vote" not in out and "script" not in out
+
+
+@node
+def test_vote_summary_keeps_raw_data_when_decoding_is_unreliable():
+    doc = document()
+    del doc["actions"][0]["trace"]["decoded"]
+    out = in_node("return V.voteSummary(docs[0]);", doc)
+    assert not out["script_matches"]
+    assert out["actions"][0]["input"] == doc["actions"][0]["data"]
+    assert out["script"] == doc["script"]
+
+
+@node
+def test_debug_download_is_data_and_replays_only_ethereum_actions():
+    import ast
+    from pathlib import Path
+
+    doc = document()
+    doc["simulation"] = {"chain": 1, "block": 12345, "timestamp": 67890}
+    doc["actions"][0]["trace"]["storage"] = [
+        {"address": TARGET, "slot": "0x01", "var": '"}\nraise Exception()\n#', "before": "0x00", "after": "0x01"}
+    ]
+    template = Path(VIEWER).with_name("debug.py").read_text()
+    source = in_node("return V.debugScript(docs[0], docs[1]);", doc, template)
+    tree = ast.parse(source)
+    plan = next(n for n in tree.body if isinstance(n, ast.Assign) and n.targets[0].id == "PLAN")
+    data = ast.literal_eval(plan.value)
+    assert data["block"] == 12345 and data["advance_vote_time"]
+    assert [a["data"] for a in data["actions"]] == [a["data"] for a in doc["actions"]]
+    assert data["slots"][0]["name"] == doc["actions"][0]["trace"]["storage"][0]["var"]
+    assert not any(isinstance(n, ast.Raise) for n in tree.body)
+    assert source.startswith("# /// script") and "titanoboa==" in source
+
+
+@node
+def test_debug_download_requires_the_recorded_block_and_matching_script():
+    doc = document()
+    bad = document()
+    bad["simulation"] = {"chain": 1, "block": 123, "timestamp": 456}
+    bad["actions"][0]["data"] = "0x"
+    script = """
+      return docs.map(doc => {
+        try { V.debugScript(doc, "PLAN = {}"); } catch (error) { return error.message; }
+      });
+    """
+    missing, mismatch = in_node(script, doc, bad)
+    assert "block" in missing and "script" in mismatch

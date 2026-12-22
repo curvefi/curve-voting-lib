@@ -147,6 +147,31 @@ what is behind it. The page checks itself: `VoteTrace.verify` builds the script 
 every row again from its calldata, in the browser, so what is shown is what would be signed. A vote that is not
 created has a button that sends `newVote` from the wallet; one that passed, `executeVote`.
 
+**Review and replay.** *Copy JSON* copies a compact summary of actions, effects and errors. Keep the original
+trace or its IPFS CID for replay. *Debug .py* opens, on the page itself, the script that replays a verified trace on an Ethereum
+fork at the recorded block and timestamp: read it there, then download or copy it. It leaves the trace untouched. Review the script, set `RPC_URL` to an Ethereum archive
+endpoint and run it with [uv](https://docs.astral.sh/uv/).
+
+```sh
+uv run --script vote-debug.py
+```
+
+The script pins Python and the main dependencies. To freeze transitive dependencies as well, run
+`uv lock --script vote-debug.py` and share the adjacent `vote-debug.py.lock` with the script.
+Add comments and assertions in `replay()`. For example, inside the action loop, check a known getter on the fork.
+
+```python
+if number == 1:
+    response = boa.env.execute_code(to_address=pool, data=keccak(text="fee()")[:4], is_modifying=False)
+    assert not response.is_error and int.from_bytes(response.output) == expected_fee
+```
+
+Define `pool` and `expected_fee` for the vote under review. The script checks the script hash, fork, recorded
+storage changes and emitted events. For simulated governance execution of drafts and open votes it advances the
+fork by `voteTime()`, as the library does. It calls targets as the DAO agent on the local fork. It never sends a
+transaction. Governance authorization, delivery on other chains and the intent of the proposal require separate
+checks. A draft that depends on unrecorded local deployments or state overrides may fail to replay.
+
 **In the terminal** (`vote_trace/viewer/text.py`, the `vote-trace` command) the same rows are plain text, a row for a call,
 indented under the call that makes or carries it, so a pager, a diff or an editor reads them; it ends with the
 addresses behind the names. `--vim` walks it as a tree, the way netrw walks a directory: the votes first, `<CR>`
